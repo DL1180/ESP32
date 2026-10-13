@@ -1,0 +1,17 @@
+Command: cmake -G Ninja -B C:\esp\project\build -DPYTHON_DEPS_CHECKED=1 -DPYTHON=C:\Espressif\tools\python\v6.0\venv\Scripts\python.exe -DESP_PLATFORM=1 -DCCACHE_ENABLE=False C:\esp\project
+Configuration Report               
++---------------------------------+
+|  Parser Version: 1              |
+|  Verbosity: default             |
+|  Defaults policy: sdkconfig     |
+|  Status: Finished successfully  |
+|                                 |
++---------------------------------+
+CMake Error at C:/esp/v6.0/esp-idf/tools/cmake/component.cmake:321 (message):
+  Include directory 'C:/esp/project/components/io_i2c/include' is not a
+  directory.
+Call Stack (most recent call first):
+  C:/esp/v6.0/esp-idf/tools/cmake/component.cmake:496 (__component_add_include_dirs)
+  components/io_i2c/CMakeLists.txt:1 (idf_component_register)
+
+
