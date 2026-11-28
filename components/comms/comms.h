@@ -3,52 +3,81 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "esp_err.h"
 
 // ---- Protocol constants ----
-#define COMMS_START_BYTE   0xAA
+#define COMMS_START_BYTE         0xAA
+#define COMMS_TYPE_CMD           0x01  // Pi -> ESP32
+#define COMMS_TYPE_STATUS        0x02  // ESP32 -> Pi
 
-#define COMMS_TYPE_CMD     0x01  // Pi -> ESP32
-#define COMMS_TYPE_STATUS  0x02  // ESP32 -> Pi
+// Must match the version sent by the Pi.
+#define COMMS_PROTOCOL_VERSION   1
+#define COMMS_TYPE_MOTOR_TEST 0x03
+
+esp_err_t comms_send_motor_test(
+    int16_t linear_mmps,
+    int16_t angular_milliradps,
+    int16_t motor1,
+    int16_t motor2,
+    uint8_t status_flags
+);
+
+// ---- Connection selection ----
+typedef enum {
+    COMMS_LINK_USB = 0,
+    COMMS_LINK_UART
+} comms_link_t;
 
 // ---- Pi -> ESP32 command payload ----
 typedef struct __attribute__((packed)) {
-    uint8_t  version;            // protocol version
-    uint8_t  mode;               // 0=idle,1=manual,2=auto,3=fault, etc.
-    uint8_t  flags;              // bit0=motors_enable, bit1=clear_faults, etc.
-    int16_t  linear_mmps;        // forward/backward velocity
-    int16_t  angular_milliradps; // turn rate
+    uint8_t version;
+    uint8_t mode;
+    uint8_t flags;
+    int16_t linear_mmps;
+    int16_t angular_milliradps;
 } pi_cmd_t;
 
 // ---- ESP32 -> Pi status payload ----
 typedef struct __attribute__((packed)) {
-    uint8_t  version;
-    uint8_t  mode;           // current mode
-    uint8_t  safety_flags;   // bit0=deadman_ok, bit1=estop_latched, ...
-    uint8_t  fault_flags;    // driver/sensor faults
+    uint8_t version;
+    uint8_t mode;
+    uint8_t safety_flags;
+    uint8_t fault_flags;
 
     uint16_t batt_mv;
-    int16_t  batt_ma;
-    uint8_t  batt_soc;
-    uint8_t  batt_flags;     // low, critical, charging, etc.
+    int16_t batt_ma;
+    uint8_t batt_soc;
+    uint8_t batt_flags;
 
     uint16_t us_front_mm;
     uint16_t us_rear_mm;
     uint16_t us_left_mm;
     uint16_t us_right_mm;
 
-    uint8_t  rail_flags;     // 5V/12V/logic OK bits
+    uint8_t rail_flags;
 } esp_status_t;
 
 // ---- Public API ----
 
-// Initialize USB-CDC-backed UART0 and internal state
-void comms_init(void);
+// Initialize one connection at startup.
+// Runtime switching is not supported by this module.
+esp_err_t comms_init(comms_link_t link);
 
-// Call this frequently from a task/loop to process incoming bytes
+// Process incoming bytes and continue pending status transmission.
+// Call frequently from the same task that uses the other functions.
 void comms_poll(void);
 
-// Returns true if a *new* command from Pi has been parsed since last call
+// Return a new command only if it has not expired.
 bool comms_get_latest_cmd(pi_cmd_t *out);
 
-// Send a status packet to the Pi (non-blocking write to USB CDC)
-void comms_send_status(const esp_status_t *status);
+// True before the first accepted command or after the timeout.
+bool comms_is_timed_out(void);
+
+// Configure the command timeout. Zero is rejected.
+// Choose this based on the Pi command rate and stopping requirements.
+esp_err_t comms_set_timeout(uint32_t timeout_ms);
+
+// Queue one status packet.
+// ESP_OK means queued, not confirmed received by the Pi.
+// ESP_ERR_NO_MEM means the previous packet is still pending.
+esp_err_t comms_send_status(const esp_status_t *status);

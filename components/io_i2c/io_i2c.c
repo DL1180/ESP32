@@ -1,6 +1,6 @@
 #include "io_i2c.h"
 #include "driver/i2c.h"
-
+#include "esp_err.h"
 void io_i2c_init(void)
 {
     i2c_config_t cfg = {
@@ -12,8 +12,8 @@ void io_i2c_init(void)
         .master.clk_speed = I2C_FREQ_HZ,
     };
 
-    i2c_param_config(I2C_PORT, &cfg);
-    i2c_driver_install(I2C_PORT, cfg.mode, 0, 0, 0);
+    ESP_ERROR_CHECK(i2c_param_config(I2C_PORT, &cfg));
+    ESP_ERROR_CHECK(i2c_driver_install(I2C_PORT, cfg.mode, 0, 0, 0));
 }
 
 i2c_port_t io_i2c_get_port(void)
@@ -26,7 +26,19 @@ esp_err_t io_i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t data)
     uint8_t buf[2] = { reg, data };
     return i2c_master_write_to_device(I2C_PORT, addr, buf, 2, 1000 / portTICK_PERIOD_MS);
 }
+esp_err_t io_i2c_write_reg16(uint8_t addr, uint8_t reg, uint16_t value)
+{
+    uint8_t buf[3] = {
+        reg,
+        (uint8_t)(value >> 8),
+        (uint8_t)(value & 0xFF)
+    };
 
+    return i2c_master_write_to_device(
+        I2C_PORT, addr, buf, sizeof(buf),
+        1000 / portTICK_PERIOD_MS
+    );
+}
 esp_err_t io_i2c_read_reg(uint8_t addr, uint8_t reg, uint8_t *data)
 {
     return i2c_master_write_read_device(

@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS 
+    SRCS "battery_led.c" "io_battery.c"
     INCLUDE_DIRS "."
-    REQUIRES
+    PRIV_REQUIRES io_i2c io_shiftreg
 )

@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "io_inputs.c" 
+    SRCS "io_inputs.c"
     INCLUDE_DIRS "."
-    REQUIRES
+    PRIV_REQUIRES io_shiftreg
 )

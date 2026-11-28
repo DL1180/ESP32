@@ -3,11 +3,13 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+// Returns true when the deadman switch input is LOW.
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+bool deadman_read(void);
 /**
  * @brief Initialize the deadman component
  * @return true on success, false on failure

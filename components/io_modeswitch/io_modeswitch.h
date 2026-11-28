@@ -1,11 +1,6 @@
-//Client API for modeswitch (internal)
 #pragma once
-#include "driver/gpio.h"
-#include <stdbool.h>
+
 #include <stdint.h>
-#include "io_shiftreg.h"
-
-
 
 typedef enum {
     MODE_MANUAL = 0,
@@ -14,7 +9,11 @@ typedef enum {
     MODE_INVALID
 } mode_t;
 
-//Public API
+// Decode the mode contacts from a shift-register reading.
 void io_modeswitch_update(uint16_t shift_bits);
+
+// Return the current mode, or the last valid mode.
 mode_t io_modeswitch_get(void);
-const char* mode_to_string(mode_t m);
+
+// Return a readable mode name for logging.
+const char *mode_to_string(mode_t mode);
