@@ -1,118 +1,135 @@
+#include <stdbool.h>
+#include <stdint.h>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "esp_log.h"
-
-// Component headers 
-
-#include "io_i2c.h"
-#include "io_shiftreg.h"
-#include "io_deadman.h"
-#include "io_modeswitch.h"
-#include "io_ultrasonic.h"
-#include "io_sabertooth.h"
+#include "esp_err.h"
+#include "esp_timer.h"
 #include "comms.h"
-#include "safety.h"
+#include "io_inputs.h"
+#include "io_shiftreg.h"
+#include "io_sabertooth.h"
 
-static const char *TAG = "MAIN";
+// Leave at 0 for the first USB and telemetry test.
+#define ALLOW_BENCH_MOTION        0
 
-//===========================================================
-// Initialization
-//===========================================================
-static void init_system(void) {
-    ESP_LOGI(TAG, "Initializing components...");
+// Set to the measured straight-line wheel speed at BENCH_OUTPUT_LIMIT.
+// Zero keeps motion disabled until you supply a measured value.
+#define BENCH_SPEED_AT_LIMIT_MMPS 0
+#define BENCH_OUTPUT_LIMIT       15
 
-    // Input modules
+// Set each sign after verifying which direction is physically forward.
+#define MOTOR1_FORWARD_SIGN       1
+#define MOTOR2_FORWARD_SIGN       1
+
+// These bits must match the Pi sender.
+#define CMD_ENABLE_MOTORS         (1U << 0)
+#define CMD_RESET_STOP            (1U << 1)
+
+#define COMMAND_TIMEOUT_MS        250
+#define TELEMETRY_INTERVAL_US     100000LL
+
+static int16_t bench_output(int16_t linear_mmps)
+{
+#if ALLOW_BENCH_MOTION && BENCH_SPEED_AT_LIMIT_MMPS > 0
+    int32_t speed = linear_mmps;
+
+    if (speed > BENCH_SPEED_AT_LIMIT_MMPS) {
+        speed = BENCH_SPEED_AT_LIMIT_MMPS;
+    } else if (speed < -BENCH_SPEED_AT_LIMIT_MMPS) {
+        speed = -BENCH_SPEED_AT_LIMIT_MMPS;
+    }
+
+    return (int16_t)(speed * BENCH_OUTPUT_LIMIT / BENCH_SPEED_AT_LIMIT_MMPS);
+#else
+    (void)linear_mmps;
+    return 0;
+#endif
+}
+
+void app_main(void)
+{
     io_shiftreg_init();
-    io_deadman_init();
-    io_modeswitch_init();
+    ESP_ERROR_CHECK(io_sabertooth_init());
+    ESP_ERROR_CHECK(comms_init(COMMS_LINK_USB));
+    ESP_ERROR_CHECK(comms_set_timeout(COMMAND_TIMEOUT_MS));
 
-    // Direct sensors
-    io_ultrasonic_init();
+    bool stop_latched = true;
+    bool reset_was_high = true;
+    pi_cmd_t latest = {0};
+    int64_t next_telemetry_us = 0;
 
-    // Motor driver
-    io_sabertooth_init();
-
-    //Commmunication with Raspberry Pi
-    comms_init();
-
-    // Safety systems
-    safety_init();
-
-    ESP_LOGI(TAG, "Initialization complete.");
-}
-
-static void control_task(void *arg)
-{
-    const TickType_t period = pdMS_TO_TICKS(5); // 200 Hz control loop
-    TickType_t last_wake = xTaskGetTickCount();
-
-    while (1) {
-        // --- Read Inputs --- 
-        uint16_t bits = io_shiftreg_read();
-        bool deadman = deadman_read();
-        mode_t mode = io_modeswitch_get();
-
-        // --- Read sensors --- 
-        ultrasonic_update();
-        ultrasonic_data_t us = ultrasonic_get_data();
-
-        // --- Safety Logic ---
-        safety_state_t safe = safety_evaluate(deadman, mode, joystick, &us);
-
-        // --- Communicate with Pi ---
-        comms_send_state(bits, deadman, mode, &us, safe);
-        comms_receive_commands(); //non-blocking receive
-
-        // --- Apply motor commands (Sabertooth) ---
-        safety_apply_motor_output(safe);
-
-        vTaskDelayUntil(&last_wake, period);
-    }   
-}
-
-// ===========================================================
-// Main entry point
-// ===========================================================
-
-void app_main()
-{
-    ESP_LOGI(TAG, "Wheelchair Control System Starting...");
-
-    init_system();
-    // Create the main control task loop
-    xTaskCreate(control_task, "control_task", 4096, NULL, 5, NULL, 1);
-    // The control task will run indefinitely, so we don't need to do anything else here.
-    // If we wanted to, we could create additional tasks here for other functions (e.g., diagnostics, logging, etc.)
-    // We specify that it will run on Core 1 to keep the main control loop separate from any Wi-Fi or Bluetooth tasks that might run on Core 0.
-    // Note: The stack size of 4096 bytes is a starting point and may need to be adjusted based on the actual memory usage of the control task.
-    // The priority of 5 is chosen to ensure that the control task has sufficient priority to run reliably, but this may also need to be adjusted based on the overall task scheduling in the system.
-    // app_main returns, but FreeRTOS will keep running the control task indefinitely.
-
-    comms_init();
-
-    while (1) {
-        // Process incoming bytes from Pi
+    while (true) {
         comms_poll();
+        io_inputs_t inputs = io_inputs_read();
 
-        // Check for new command
         pi_cmd_t cmd;
-        if (comms_get_latest_cmd(&cmd)) {
-            // Apply mode, flags, and velocity to your Sabertooth control
+        bool fresh = comms_get_latest_cmd(&cmd);
+        bool timed_out = comms_is_timed_out();
+
+        if (fresh) {
+            latest = cmd;
         }
 
-        // Periodically send status (e.g., every 20 ms)
-        static uint32_t last_ms = 0;
-        uint32_t now_ms = (xTaskGetTickCount() * 1000) / configTICK_RATE_HZ;
-        if (now_ms - last_ms >= 20) {
-            last_ms = now_ms;
+        bool stop_input = inputs.deadman_pressed || inputs.sabertooth_fault;
+        int16_t motor1 = 0;
+        int16_t motor2 = 0;
 
-            esp_status_t st = {0};
-            st.version      = 1;
-            // fill from battery monitor, deadman, ultrasonic, rails, etc.
-
-            comms_send_status(&st);
+        if (stop_input || timed_out) {
+            stop_latched = true;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(1));
+        if (fresh) {
+            bool reset_high = (cmd.flags & CMD_RESET_STOP) != 0;
+            bool enabled = (cmd.flags & CMD_ENABLE_MOTORS) != 0;
+            bool neutral = cmd.linear_mmps == 0 && cmd.angular_milliradps == 0;
+            bool reset_edge = reset_high && !reset_was_high;
+            reset_was_high = reset_high;
+
+            if (reset_edge && neutral && !enabled && !stop_input && !timed_out) {
+                stop_latched = false;
+            }
+
+            if (!stop_latched && !timed_out && enabled && !reset_high &&
+                cmd.angular_milliradps == 0) {
+                int16_t output = bench_output(cmd.linear_mmps);
+                motor1 = MOTOR1_FORWARD_SIGN * output;
+                motor2 = MOTOR2_FORWARD_SIGN * output;
+            }
+        } else if (!stop_latched && !timed_out) {
+            // Hold the last live command between packets.
+            if ((latest.flags & CMD_ENABLE_MOTORS) &&
+                !(latest.flags & CMD_RESET_STOP) &&
+                latest.angular_milliradps == 0) {
+                int16_t output = bench_output(latest.linear_mmps);
+                motor1 = MOTOR1_FORWARD_SIGN * output;
+                motor2 = MOTOR2_FORWARD_SIGN * output;
+            }
+        }
+
+        esp_err_t tx_err = io_sabertooth_set_motors(motor1, motor2);
+        if (tx_err != ESP_OK) {
+            stop_latched = true;
+            (void)io_sabertooth_stop();
+        }
+
+        int64_t now_us = esp_timer_get_time();
+        if (now_us >= next_telemetry_us) {
+            uint8_t status_flags =
+                (stop_latched           ? (1U << 0) : 0) |
+                (timed_out              ? (1U << 1) : 0) |
+                (inputs.deadman_pressed ? (1U << 2) : 0) |
+                (inputs.sabertooth_fault ? (1U << 3) : 0) |
+                (tx_err == ESP_OK       ? (1U << 4) : 0);
+
+            (void)comms_send_motor_test(
+                latest.linear_mmps, latest.angular_milliradps,
+                motor1, motor2, status_flags
+            );
+            next_telemetry_us = now_us + TELEMETRY_INTERVAL_US;
+        }
+
+        TickType_t ticks = pdMS_TO_TICKS(20);
+        vTaskDelay(ticks > 0 ? ticks : 1);
     }
 }

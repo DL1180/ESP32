@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "io_shiftreg.c" 
+    SRCS "io_shiftreg.c"
     INCLUDE_DIRS "."
-    REQUIRES driver
+    REQUIRES esp_driver_gpio
 )

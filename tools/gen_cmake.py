@@ -64,7 +64,7 @@ def build_cmakelists_text(name, sources, includes, requires):
         for inc in includes:
             lines.append(f"        \"{inc}\"")
     else:
-        lines.append("    INCLUDE_DIRS \"include\"")
+        lines.append("    INCLUDE_DIRS \".\"")
 
     if requires:
         lines.append("    REQUIRES")

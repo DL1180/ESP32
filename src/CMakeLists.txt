@@ -1,6 +1,5 @@
-# This file was automatically generated for projects
-# without default 'CMakeLists.txt' file.
-
-FILE(GLOB_RECURSE app_sources ${CMAKE_SOURCE_DIR}/src/*.*)
-INCLUDE DIR ${CMAKE_SOURCE_DIR}/components/
-idf_component_register(SRCS ${app_sources})
+idf_component_register(
+    SRCS "main.c"
+    INCLUDE_DIRS "."
+    PRIV_REQUIRES comms io_inputs io_shiftreg io_sabertooth esp_timer
+)

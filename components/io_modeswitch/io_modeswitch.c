@@ -1,13 +1,14 @@
 #include "io_modeswitch.h"
+#include "io_shiftreg.h"
+#include <stdbool.h>
 
 // Bit positions in the shift-register reading.
 // These still need to be checked against io_shiftreg.c.
-#define BIT_MODE_MANUAL      (1U << 8)
-#define BIT_MODE_ASSISTED    (1U << 9)
-#define BIT_MODE_AUTONOMOUS  (1U << 10)
+#define BIT_MODE_MANUAL      (1U << SR_MODE_MANUAL)
+#define BIT_MODE_ASSISTED    (1U << SR_MODE_ASSISTED)
+#define BIT_MODE_AUTONOMOUS  (1U << SR_MODE_FULLAUTO)
 
-static mode_t last_valid = MODE_MANUAL;
-static mode_t current_mode = MODE_MANUAL;
+static mode_t current_mode = MODE_INVALID;
 
 void io_modeswitch_update(uint16_t shift_bits)
 {
@@ -16,7 +17,10 @@ void io_modeswitch_update(uint16_t shift_bits)
     int assisted = (shift_bits & BIT_MODE_ASSISTED) == 0;
     int autonomous = (shift_bits & BIT_MODE_AUTONOMOUS) == 0;
 
-    if (manual) {
+    // Exactly one mode must be active.
+    if (manual + assisted + autonomous != 1) {
+        current_mode = MODE_INVALID;
+    } else if (manual) {
         current_mode = MODE_MANUAL;
     } else if (assisted) {
         current_mode = MODE_ASSISTED;
@@ -25,18 +29,10 @@ void io_modeswitch_update(uint16_t shift_bits)
     } else {
         current_mode = MODE_INVALID;
     }
-
-    if (current_mode != MODE_INVALID) {
-        last_valid = current_mode;
-    }
 }
 
 mode_t io_modeswitch_get(void)
 {
-    if (current_mode == MODE_INVALID) {
-        return last_valid;
-    }
-
     return current_mode;
 }
 

@@ -235,7 +235,3 @@ bool io_ultrasonic_get(uint8_t sensor_index, ultrasonic_reading_t *out)
     }
     return true;
 }
-esp_err_t io_sabertooth_stop(void)
-{
-    return io_sabertooth_set_motors(0, 0);
-}
