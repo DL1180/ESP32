@@ -2,24 +2,6 @@
 
 The XIAO ESP32-S3 handles the wheelchair's low-level control. It reads the sensors and switches, checks safety, sends motor commands to the Sabertooth and reports system status to the Raspberry Pi 5.
 
-## Current limitations and improvements needed
-
-The modules are implemented, but the firmware is not yet validated for passenger use. Nonzero motor output and battery ADC measurements are disabled by default.
-
-| Module | What is missing or needs improvement |
-|---|---|
-| `drive_control` | Measure wheel spacing, motor direction and wheel speed at a known power command. Motor control is open-loop; there is no encoder feedback or closed-loop speed control. |
-| `io_sabertooth` | Verify serial configuration, motor mapping, feedback, current limits and independent driver timeout in DEScribe. |
-| `io_outputs` | Confirm charger-enable wiring for the assembled PCB. Brake control and contactor control are not implemented. |
-| `io_battery` | Verify ADC input voltages and divider ratios. Battery percentage (SOC) is not implemented; low-voltage warnings are not battery protection. |
-| `battery_led.c` | Verify LED order, colors and charger indications on the PCB. |
-| `io_ultrasonic_old` | Test all eight sensors, their positions, echo voltage levels, crosstalk and actual scan timing. No echo or invalid readings block movement. A GPIO/I2C failure requires reinitialization. |
-| `io_inputs`, `io_shiftreg`, `io_modeswitch` | Verify switch polarity, joystick neutral, shift-register bit order and disconnected-input behavior. |
-| `safety` | Validate stopping distances and sensor coverage. Add direction-aware obstacle handling if needed. An independent hardware E-stop and braking system must be verified. |
-| `comms` | Verify that the Pi/ROS software sends commands continuously, handles stop/reset and decodes the full status packet. |
-| `main.c` | Assisted mode currently behaves like manual mode. All modes depend on a fresh Pi enable command; standalone manual operation is not implemented. |
-
-Keep nonzero motor output disabled until calibration, independent stopping hardware and the driver timeout are verified. Check the ADC input voltages physically before applying battery power; disabling ADC reads does not protect the chip from overvoltage.
 
 ## Hardware components
 
