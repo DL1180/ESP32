@@ -22,8 +22,8 @@ static const char *TAG = "io_ultrasonic";
 #define SENSOR_INTERVAL_US       65000LL
 #define ECHO_TIMEOUT_US          30000LL
 #define READING_MAX_AGE_US      1000000LL
-#define MIN_DISTANCE_MM             20
-#define MAX_DISTANCE_MM           4000
+#define MIN_DISTANCE_M           0.02f
+#define MAX_DISTANCE_M           4.0f
 
 // Array index 0 = physical sensor 1.
 static const uint8_t mux_channel[ULTRASONIC_SENSOR_COUNT] = {
@@ -165,13 +165,13 @@ void io_ultrasonic_update(void)
 
         // A timeout is an invalid reading, not a zero-distance obstacle
         // and not proof that the path is clear.
+        readings[active_sensor].valid = false;
         if (complete && fall_us <= echo_deadline_us && fall_us > rise_us) {
             int64_t width_us = fall_us - rise_us;
-            // Datasheet conversion: cm = echo microseconds / 58.
-            int64_t distance_mm = (width_us * 10 + 29) / 58;
-            if (distance_mm >= MIN_DISTANCE_MM &&
-                distance_mm <= MAX_DISTANCE_MM) {
-                readings[active_sensor].distance_mm = (uint16_t)distance_mm;
+            // Distance = round-trip time x speed of sound / 2.
+            float distance_m = width_us * 0.0001715f;
+            if (distance_m >= MIN_DISTANCE_M && distance_m <= MAX_DISTANCE_M) {
+                readings[active_sensor].distance_m = distance_m;
                 readings[active_sensor].measured_us = fall_us;
                 readings[active_sensor].valid = true;
             }
@@ -182,8 +182,7 @@ void io_ultrasonic_update(void)
 
     active_sensor = next_sensor;
     next_sensor = (next_sensor + 1) % ULTRASONIC_SENSOR_COUNT;
-    readings[active_sensor].valid = false;
-
+    // Keep the previous reading until this measurement finishes.
     uint8_t channel = mux_channel[active_sensor];
     gpio_set_level(PIN_S0, channel & 1);
     gpio_set_level(PIN_S1, (channel >> 1) & 1);
@@ -192,7 +191,10 @@ void io_ultrasonic_update(void)
 
     // Skip a channel that is already HIGH before its trigger.
     next_trigger_us = esp_timer_get_time() + SENSOR_INTERVAL_US;
-    if (gpio_get_level(PIN_ECHO)) return;
+    if (gpio_get_level(PIN_ECHO)) {
+        readings[active_sensor].valid = false;
+        return;
+    }
 
     portENTER_CRITICAL(&echo_lock);
     echo_rise_us = 0;
@@ -201,7 +203,11 @@ void io_ultrasonic_update(void)
     echo_complete = false;
     capture_enabled = true;
     portEXIT_CRITICAL(&echo_lock);
-    gpio_intr_enable(PIN_ECHO);
+    if (gpio_intr_enable(PIN_ECHO) != ESP_OK) {
+        readings[active_sensor].valid = false;
+        stop_capture();
+        return;
+    }
 
     int64_t trigger_start_us = esp_timer_get_time();
     echo_deadline_us = trigger_start_us + ECHO_TIMEOUT_US;

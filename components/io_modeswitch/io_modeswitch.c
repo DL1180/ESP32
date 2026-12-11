@@ -8,7 +8,7 @@
 #define BIT_MODE_ASSISTED    (1U << SR_MODE_ASSISTED)
 #define BIT_MODE_AUTONOMOUS  (1U << SR_MODE_FULLAUTO)
 
-static mode_t current_mode = MODE_INVALID;
+static wheelchair_mode_t current_mode = MODE_INVALID;
 
 void io_modeswitch_update(uint16_t shift_bits)
 {
@@ -31,12 +31,12 @@ void io_modeswitch_update(uint16_t shift_bits)
     }
 }
 
-mode_t io_modeswitch_get(void)
+wheelchair_mode_t io_modeswitch_get(void)
 {
     return current_mode;
 }
 
-const char *mode_to_string(mode_t mode)
+const char *mode_to_string(wheelchair_mode_t mode)
 {
     switch (mode) {
         case MODE_MANUAL:

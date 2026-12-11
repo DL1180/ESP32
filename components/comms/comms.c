@@ -53,7 +53,8 @@ static int64_t s_last_cmd_us = 0;
 static uint32_t s_timeout_ms = COMMS_DEFAULT_TIMEOUT_MS;
 
 // ---- Pending status packet ----
-static uint8_t s_tx_frame[3 + sizeof(esp_status_t) + 1];
+_Static_assert(sizeof(full_status_t) == 55, "Full status layout changed");
+static uint8_t s_tx_frame[3 + sizeof(full_status_t) + 1];
 static size_t s_tx_len = 0;
 static size_t s_tx_offset = 0;
 
@@ -410,6 +411,27 @@ esp_err_t comms_send_motor_test(
     s_tx_frame[idx++] = checksum;
 
     s_tx_len = idx;
+    s_tx_offset = 0;
+    comms_flush_tx();
+    return ESP_OK;
+}
+
+esp_err_t comms_send_full_status(const full_status_t *status)
+{
+    if (!status) return ESP_ERR_INVALID_ARG;
+    if (!s_initialized) return ESP_ERR_INVALID_STATE;
+    comms_flush_tx();
+    if (s_tx_len != 0) return ESP_ERR_NO_MEM;
+
+    full_status_t payload = *status;
+    payload.version = COMMS_PROTOCOL_VERSION;
+    s_tx_frame[0] = COMMS_START_BYTE;
+    s_tx_frame[1] = COMMS_TYPE_FULL_STATUS;
+    s_tx_frame[2] = sizeof(payload);
+    memcpy(s_tx_frame + 3, &payload, sizeof(payload));
+    s_tx_len = 3 + sizeof(payload);
+    s_tx_frame[s_tx_len] = comms_calc_chk(s_tx_frame, s_tx_len);
+    s_tx_len++;
     s_tx_offset = 0;
     comms_flush_tx();
     return ESP_OK;

@@ -23,8 +23,8 @@ Sensor   Mux pin   Select S2 S1 S0   MCP23008
 */
 
 typedef struct {
-    uint16_t distance_mm;  // Last successful distance; check valid before use
-    bool valid;           // False for failed, pending, or stale readings
+    float distance_m;  // Last successful distance; check valid before use
+    bool valid;           // False for failed or stale readings
     int64_t measured_us;  // Time of last successful echo, since startup
 } ultrasonic_reading_t;
 

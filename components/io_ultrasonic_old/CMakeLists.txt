@@ -5,4 +5,5 @@ idf_component_register(
         io_i2c
         esp_driver_gpio
         esp_timer
+        esp_rom
 )

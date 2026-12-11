@@ -1,6 +1,9 @@
 #include "io_i2c.h"
 #include "driver/i2c.h"
 #include "esp_err.h"
+#include "freertos/FreeRTOS.h"
+
+#define I2C_TIMEOUT_TICKS (pdMS_TO_TICKS(10) > 0 ? pdMS_TO_TICKS(10) : 1)
 void io_i2c_init(void)
 {
     i2c_config_t cfg = {
@@ -24,7 +27,7 @@ i2c_port_t io_i2c_get_port(void)
 esp_err_t io_i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t data)
 {
     uint8_t buf[2] = { reg, data };
-    return i2c_master_write_to_device(I2C_PORT, addr, buf, 2, 1000 / portTICK_PERIOD_MS);
+    return i2c_master_write_to_device(I2C_PORT, addr, buf, 2, I2C_TIMEOUT_TICKS);
 }
 esp_err_t io_i2c_write_reg16(uint8_t addr, uint8_t reg, uint16_t value)
 {
@@ -36,13 +39,13 @@ esp_err_t io_i2c_write_reg16(uint8_t addr, uint8_t reg, uint16_t value)
 
     return i2c_master_write_to_device(
         I2C_PORT, addr, buf, sizeof(buf),
-        1000 / portTICK_PERIOD_MS
+        I2C_TIMEOUT_TICKS
     );
 }
 esp_err_t io_i2c_read_reg(uint8_t addr, uint8_t reg, uint8_t *data)
 {
     return i2c_master_write_read_device(
-        I2C_PORT, addr, &reg, 1, data, 1, 1000 / portTICK_PERIOD_MS
+        I2C_PORT, addr, &reg, 1, data, 1, I2C_TIMEOUT_TICKS
     );
 }
 
@@ -50,7 +53,7 @@ esp_err_t io_i2c_read_reg16(uint8_t addr, uint8_t reg, uint16_t *value)
 {
     uint8_t buf[2];
     esp_err_t err = i2c_master_write_read_device(
-        I2C_PORT, addr, &reg, 1, buf, 2, 1000 / portTICK_PERIOD_MS
+        I2C_PORT, addr, &reg, 1, buf, 2, I2C_TIMEOUT_TICKS
     );
     if (err == ESP_OK) {
         *value = (buf[0] << 8) | buf[1];

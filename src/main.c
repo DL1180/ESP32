@@ -1,6 +1,5 @@
 #include <stdbool.h>
 #include <stdint.h>
-
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_err.h"
@@ -8,128 +7,108 @@
 #include "comms.h"
 #include "io_inputs.h"
 #include "io_shiftreg.h"
+#include "io_modeswitch.h"
+#include "io_i2c.h"
+#include "io_ultrasonic.h"
+#include "io_battery.h"
 #include "io_sabertooth.h"
+#include "safety.h"
 
-// Leave at 0 for the first USB and telemetry test.
-#define ALLOW_BENCH_MOTION        0
-
-// Set to the measured straight-line wheel speed at BENCH_OUTPUT_LIMIT.
-// Zero keeps motion disabled until you supply a measured value.
-#define BENCH_SPEED_AT_LIMIT_MMPS 0
-#define BENCH_OUTPUT_LIMIT       15
-
-// Set each sign after verifying which direction is physically forward.
-#define MOTOR1_FORWARD_SIGN       1
-#define MOTOR2_FORWARD_SIGN       1
-
-// These bits must match the Pi sender.
-#define CMD_ENABLE_MOTORS         (1U << 0)
-#define CMD_RESET_STOP            (1U << 1)
-
-#define COMMAND_TIMEOUT_MS        250
-#define TELEMETRY_INTERVAL_US     100000LL
-
-static int16_t bench_output(int16_t linear_mmps)
-{
-#if ALLOW_BENCH_MOTION && BENCH_SPEED_AT_LIMIT_MMPS > 0
-    int32_t speed = linear_mmps;
-
-    if (speed > BENCH_SPEED_AT_LIMIT_MMPS) {
-        speed = BENCH_SPEED_AT_LIMIT_MMPS;
-    } else if (speed < -BENCH_SPEED_AT_LIMIT_MMPS) {
-        speed = -BENCH_SPEED_AT_LIMIT_MMPS;
-    }
-
-    return (int16_t)(speed * BENCH_OUTPUT_LIMIT / BENCH_SPEED_AT_LIMIT_MMPS);
-#else
-    (void)linear_mmps;
-    return 0;
-#endif
-}
+#define PI_LINK COMMS_LINK_USB
+#define COMMAND_TIMEOUT_MS 250
+#define STATUS_INTERVAL_US 100000LL
+#define BATTERY_INTERVAL_US 1000000LL
+// Check the ADC input voltages before enabling this.
+#define READ_BATTERY_ADC 0
 
 void app_main(void)
 {
+    // Stationary test: no nonzero motor commands.
+    bool motor_ok = io_sabertooth_init() == ESP_OK;
     io_shiftreg_init();
-    ESP_ERROR_CHECK(io_sabertooth_init());
-    ESP_ERROR_CHECK(comms_init(COMMS_LINK_USB));
+    ESP_ERROR_CHECK(comms_init(PI_LINK));
     ESP_ERROR_CHECK(comms_set_timeout(COMMAND_TIMEOUT_MS));
+    io_i2c_init();
+    bool ultrasonic_ok = io_ultrasonic_init() == ESP_OK;
+    io_battery_init();
 
-    bool stop_latched = true;
-    bool reset_was_high = true;
-    pi_cmd_t latest = {0};
-    int64_t next_telemetry_us = 0;
+    int64_t next_status = 0, next_battery = 0, next_stop = 0;
+    bool stop_latched = true, reset_was_high = true;
 
-    while (true) {
+    while (1) {
         comms_poll();
         io_inputs_t inputs = io_inputs_read();
+        io_modeswitch_update(inputs.raw_bits);
+        wheelchair_mode_t mode = io_modeswitch_get();
+
+        // Repeat zero commands without flooding the motor UART.
+        int64_t now = esp_timer_get_time();
+        if (now >= next_stop) {
+            if (io_sabertooth_stop() != ESP_OK) motor_ok = false;
+            next_stop = now + 20000;
+        }
+        io_sabertooth_poll();
+        if (ultrasonic_ok) io_ultrasonic_update();
+
+        ultrasonic_reading_t us[ULTRASONIC_SENSOR_COUNT] = {0};
+        for (int i = 0; i < ULTRASONIC_SENSOR_COUNT; i++)
+            io_ultrasonic_get(i, &us[i]);
+
+        uint8_t flags = safety_check(us,
+            inputs.deadman_pressed || inputs.sabertooth_fault,
+            comms_is_timed_out(), mode != MODE_INVALID);
+        if (flags || !motor_ok) stop_latched = true;
 
         pi_cmd_t cmd;
-        bool fresh = comms_get_latest_cmd(&cmd);
-        bool timed_out = comms_is_timed_out();
-
-        if (fresh) {
-            latest = cmd;
-        }
-
-        bool stop_input = inputs.deadman_pressed || inputs.sabertooth_fault;
-        int16_t motor1 = 0;
-        int16_t motor2 = 0;
-
-        if (stop_input || timed_out) {
-            stop_latched = true;
-        }
-
-        if (fresh) {
-            bool reset_high = (cmd.flags & CMD_RESET_STOP) != 0;
-            bool enabled = (cmd.flags & CMD_ENABLE_MOTORS) != 0;
+        if (comms_get_latest_cmd(&cmd)) {
+            bool reset = (cmd.flags & 2U) != 0;
             bool neutral = cmd.linear_mmps == 0 && cmd.angular_milliradps == 0;
-            bool reset_edge = reset_high && !reset_was_high;
-            reset_was_high = reset_high;
-
-            if (reset_edge && neutral && !enabled && !stop_input && !timed_out) {
+            if (reset && !reset_was_high && neutral && !(cmd.flags & 1U)
+                && !flags && motor_ok && cmd.mode == (uint8_t)mode)
                 stop_latched = false;
-            }
-
-            if (!stop_latched && !timed_out && enabled && !reset_high &&
-                cmd.angular_milliradps == 0) {
-                int16_t output = bench_output(cmd.linear_mmps);
-                motor1 = MOTOR1_FORWARD_SIGN * output;
-                motor2 = MOTOR2_FORWARD_SIGN * output;
-            }
-        } else if (!stop_latched && !timed_out) {
-            // Hold the last live command between packets.
-            if ((latest.flags & CMD_ENABLE_MOTORS) &&
-                !(latest.flags & CMD_RESET_STOP) &&
-                latest.angular_milliradps == 0) {
-                int16_t output = bench_output(latest.linear_mmps);
-                motor1 = MOTOR1_FORWARD_SIGN * output;
-                motor2 = MOTOR2_FORWARD_SIGN * output;
-            }
+            reset_was_high = reset;
         }
 
-        esp_err_t tx_err = io_sabertooth_set_motors(motor1, motor2);
-        if (tx_err != ESP_OK) {
-            stop_latched = true;
-            (void)io_sabertooth_stop();
+        now = esp_timer_get_time();
+        // ADC conversions can delay this loop; disabled for the first test.
+        if (READ_BATTERY_ADC && now >= next_battery) {
+            io_battery_update(inputs.raw_bits);
+            next_battery = now + BATTERY_INTERVAL_US;
         }
-
-        int64_t now_us = esp_timer_get_time();
-        if (now_us >= next_telemetry_us) {
-            uint8_t status_flags =
-                (stop_latched           ? (1U << 0) : 0) |
-                (timed_out              ? (1U << 1) : 0) |
-                (inputs.deadman_pressed ? (1U << 2) : 0) |
-                (inputs.sabertooth_fault ? (1U << 3) : 0) |
-                (tx_err == ESP_OK       ? (1U << 4) : 0);
-
-            (void)comms_send_motor_test(
-                latest.linear_mmps, latest.angular_milliradps,
-                motor1, motor2, status_flags
-            );
-            next_telemetry_us = now_us + TELEMETRY_INTERVAL_US;
+        if (now >= next_status) {
+            battery_status_t battery = io_battery_get();
+            sabertooth_readings_t saber = io_sabertooth_get();
+            full_status_t status = {0};
+            status.mode = (uint8_t)mode;
+            status.input_bits = inputs.raw_bits;
+            status.safety_flags = flags | SAFETY_INHIBITED |
+                (stop_latched ? SAFETY_LATCHED : 0);
+            status.fault_flags = (!motor_ok ? 1U : 0) |
+                (inputs.sabertooth_fault ? 2U : 0) |
+                (!ultrasonic_ok ? 4U : 0);
+            for (int i = 0; i < ULTRASONIC_SENSOR_COUNT; i++) {
+                io_ultrasonic_get(i, &us[i]);
+                status.distance_mm[i] = us[i].valid ?
+                    (uint16_t)(us[i].distance_m * 1000.0f + 0.5f) :
+                    COMMS_INVALID_DISTANCE;
+                status.age_ms[i] = us[i].valid ?
+                    (uint16_t)((esp_timer_get_time() - us[i].measured_us) / 1000) :
+                    UINT16_MAX;
+            }
+            status.drive_mv = battery.drive_mv;
+            status.logic_mv = battery.logic_mv;
+            status.drive_soc = battery.drive_soc;
+            status.battery_flags = (battery.voltages_valid ? 1U : 0) |
+                (battery.charger_present ? 2U : 0) |
+                (battery.charging ? 4U : 0) |
+                (battery.charge_complete ? 8U : 0) |
+                (battery.charger_fault ? 16U : 0);
+            status.saber_valid = saber.valid_mask;
+            for (int i = 0; i < 5; i++) status.saber_value[i] = saber.value[i];
+            (void)comms_send_full_status(&status);
+            next_status = now + STATUS_INTERVAL_US;
         }
-
-        TickType_t ticks = pdMS_TO_TICKS(20);
+        TickType_t ticks = pdMS_TO_TICKS(5);
         vTaskDelay(ticks > 0 ? ticks : 1);
     }
 }

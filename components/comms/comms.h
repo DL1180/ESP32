@@ -81,3 +81,18 @@ esp_err_t comms_set_timeout(uint32_t timeout_ms);
 // ESP_OK means queued, not confirmed received by the Pi.
 // ESP_ERR_NO_MEM means the previous packet is still pending.
 esp_err_t comms_send_status(const esp_status_t *status);
+
+// Full status: all eight sensors, battery and motor driver readings.
+#define COMMS_TYPE_FULL_STATUS 0x04
+#define COMMS_INVALID_DISTANCE UINT16_MAX
+typedef struct __attribute__((packed)) {
+    uint8_t version, mode, safety_flags, fault_flags;
+    uint16_t input_bits;
+    uint16_t distance_mm[8];
+    uint16_t age_ms[8];
+    uint16_t drive_mv, logic_mv;
+    uint8_t battery_flags, drive_soc, saber_valid;
+    int16_t saber_value[5];
+} full_status_t;
+
+esp_err_t comms_send_full_status(const full_status_t *status);
