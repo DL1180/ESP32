@@ -1,11 +1,5 @@
 idf_component_register(
-    SRCS
-        "comms.c"
-        "comms_usb.c"
-        "comms_uart.c"
+    SRCS "comms.c"
     INCLUDE_DIRS "."
-    REQUIRES
-        esp_driver_uart
-        esp_driver_usb_serial_jtag
-        esp_timer
+    REQUIRES esp_driver_usb_serial_jtag esp_timer
 )

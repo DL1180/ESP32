@@ -1,4 +1,4 @@
-//The Raspberry Pi will see the ESP32-S3 as /dev/ttyACM0
+// Native USB Serial/JTAG, normally /dev/ttyACM0 on the Raspberry Pi.
 #pragma once
 
 #include <stdint.h>
@@ -26,12 +26,6 @@ esp_err_t comms_send_motor_test(
     int16_t motor2,
     uint8_t status_flags
 );
-
-// ---- Connection selection ----
-typedef enum {
-    COMMS_LINK_USB = 0,
-    COMMS_LINK_UART
-} comms_link_t;
 
 // ---- Pi -> ESP32 command payload ----
 typedef struct __attribute__((packed)) {
@@ -64,9 +58,8 @@ typedef struct __attribute__((packed)) {
 
 // ---- Public API ----
 
-// Initialize one connection at startup.
-// Runtime switching is not supported by this module.
-esp_err_t comms_init(comms_link_t link);
+// Initialize the USB connection at startup.
+esp_err_t comms_init(void);
 
 // Process incoming bytes and continue pending status transmission.
 // Call frequently from the same task that uses the other functions.

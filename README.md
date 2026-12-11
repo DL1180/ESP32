@@ -219,16 +219,11 @@ The obstacle flag starts set. The distances are provisional, not validated stopp
 
 ## comms.c
 
-Receives commands from the Pi and checks the packet length, version and XOR checksum. It also checks for a command timeout.
+Uses native USB Serial/JTAG for communication with the Raspberry Pi, normally through `/dev/ttyACM0`. Connect the XIAO USB-C port to a Pi USB port with a data cable. No separate Pi TX/RX wires are needed. The Sabertooth still uses UART1.
+
+Receives commands from the Pi and checks the packet length, version and XOR checksum. If no valid command arrives for 250 ms, the motor stop is latched. Do not mix text logs with binary packets.
 
 The ESP32 sends status packet type 04 about every 100 ms. It contains all eight distances, reading ages, switch states, battery and Sabertooth information, and safety flags. Distances are stored in meters in the ultrasonic module and sent as integer millimeters in the packet. The Pi parser needs to support type 04. The existing type 03 motor-test packet also reports requested velocity and the last motor commands accepted by the UART (not measured speed). It is sent when the serial buffer permits.
 
 See the [packet format](docs/wiring-and-packets.md#pi-packet-format).
 
-## comms_usb.c
-
-Uses USB Serial/JTAG to communicate with the Pi, normally through `/dev/ttyACM0`. This is the default connection. Do not mix text logs with binary packets.
-
-## comms_uart.c
-
-Backup connection using UART2 at 115200 baud. ESP32 GPIO40 (TX) connects to Pi RX, GPIO39 (RX) connects to Pi TX, and both share ground. Select `COMMS_LINK_UART` instead of `COMMS_LINK_USB` in main to use this connection.

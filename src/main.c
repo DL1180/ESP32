@@ -16,7 +16,6 @@
 #include "drive_control.h"
 #include "drive_config.h"
 
-#define PI_LINK COMMS_LINK_USB
 #define COMMAND_TIMEOUT_MS 250
 #define STATUS_INTERVAL_US 100000LL
 #define BATTERY_INTERVAL_US 1000000LL
@@ -28,7 +27,7 @@ void app_main(void)
     // Motor output is locked until drive_config.h has verified calibration.
     bool motor_ok = io_sabertooth_init() == ESP_OK;
     io_shiftreg_init();
-    ESP_ERROR_CHECK(comms_init(PI_LINK));
+    ESP_ERROR_CHECK(comms_init());
     ESP_ERROR_CHECK(comms_set_timeout(COMMAND_TIMEOUT_MS));
     io_i2c_init();
     bool ultrasonic_ok = io_ultrasonic_init() == ESP_OK;

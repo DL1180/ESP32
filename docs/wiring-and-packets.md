@@ -10,8 +10,9 @@
 | Mux S0 / S1 / S2 | 7 / 8 / 9 |
 | Charger enable (PCB revision dependent) | 10 |
 | Sabertooth TX / RX | 43 / 44 |
-| Pi backup UART TX / RX | 40 / 39 |
 | Battery LEDs | 38 |
+
+The Pi connects only through the XIAO USB-C data port. The mainboard To_RPi UART connector is unused by this firmware; GPIO40/39 are not configured for Pi communication. Check the assembled board's power arrangement before connecting USB to an externally powered XIAO.
 
 Each ultrasonic sensor connects through its own US board. Match signals, not connector pin numbers.
 

@@ -1,11 +1,12 @@
 #include "comms.h"
-#include "comms_interface.h"
+#include "driver/usb_serial_jtag.h"
 #include "esp_timer.h"
 
 #include <stddef.h>
 #include <string.h>
 
 #define COMMS_RX_BUF_SIZE          256
+#define COMMS_USB_TX_BUF_SIZE      256
 
 // Starting value for bench testing; tune for your control system.
 #define COMMS_DEFAULT_TIMEOUT_MS   500
@@ -23,8 +24,7 @@ _Static_assert(sizeof(pi_cmd_t) == 7,
 _Static_assert(sizeof(esp_status_t) == 19,
                "ESP status layout changed");
 
-// ---- Selected connection ----
-static comms_link_t s_link = COMMS_LINK_USB;
+// ---- USB connection ----
 static bool s_initialized = false;
 
 // ---- RX state machine ----
@@ -59,24 +59,16 @@ static uint8_t s_tx_frame[3 + sizeof(full_status_t) + 1];
 static size_t s_tx_len = 0;
 static size_t s_tx_offset = 0;
 
-// ---- Transport helpers ----
+// ---- USB Serial/JTAG ----
 
 static int comms_read_bytes(uint8_t *data, size_t len)
 {
-    if (s_link == COMMS_LINK_USB) {
-        return comms_usb_read(data, len);
-    }
-
-    return comms_uart_read(data, len);
+    return usb_serial_jtag_read_bytes(data, len, 0);
 }
 
 static int comms_write_bytes(const uint8_t *data, size_t len)
 {
-    if (s_link == COMMS_LINK_USB) {
-        return comms_usb_write(data, len);
-    }
-
-    return comms_uart_write(data, len);
+    return usb_serial_jtag_write_bytes(data, len, 0);
 }
 
 // ---- Packet helpers ----
@@ -228,34 +220,17 @@ static void comms_process_byte(uint8_t b)
 
 // ---- Public API implementation ----
 
-esp_err_t comms_init(comms_link_t link)
+esp_err_t comms_init(void)
 {
-    if (link != COMMS_LINK_USB &&
-        link != COMMS_LINK_UART) {
-        return ESP_ERR_INVALID_ARG;
-    }
+    if (s_initialized) return ESP_OK;
 
-    if (s_initialized) {
-        // Repeating the same initialization is harmless.
-        // Changing connection requires restarting.
-        return (link == s_link)
-            ? ESP_OK
-            : ESP_ERR_INVALID_STATE;
-    }
+    usb_serial_jtag_driver_config_t cfg = {
+        .rx_buffer_size = COMMS_RX_BUF_SIZE,
+        .tx_buffer_size = COMMS_USB_TX_BUF_SIZE,
+    };
+    esp_err_t err = usb_serial_jtag_driver_install(&cfg);
+    if (err != ESP_OK) return err;
 
-    esp_err_t err;
-
-    if (link == COMMS_LINK_USB) {
-        err = comms_usb_init();
-    } else {
-        err = comms_uart_init();
-    }
-
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    s_link = link;
     comms_reset_rx();
 
     memset(&s_latest_cmd, 0, sizeof(s_latest_cmd));
