@@ -48,6 +48,7 @@ static int64_t s_rx_last_byte_us = 0;
 static pi_cmd_t s_latest_cmd;
 static bool s_cmd_valid = false;
 static bool s_cmd_new = false;
+static bool s_stop_request = false;
 static int64_t s_last_cmd_us = 0;
 
 static uint32_t s_timeout_ms = COMMS_DEFAULT_TIMEOUT_MS;
@@ -139,10 +140,16 @@ static void comms_handle_packet(
     pi_cmd_t cmd;
     memcpy(&cmd, payload, sizeof(cmd));
 
-    // Reject an incompatible protocol version.
-    if (cmd.version != COMMS_PROTOCOL_VERSION) {
+    // Reject invalid commands and remember stop requests even in a batch.
+    if (cmd.version != COMMS_PROTOCOL_VERSION || cmd.mode > 2 ||
+        (cmd.flags & ~(CMD_ENABLE_MOTORS | CMD_RESET_STOP))) {
+        s_stop_request = true;
+        s_cmd_valid = false;
+        s_cmd_new = false;
         return;
     }
+    if (!(cmd.flags & CMD_ENABLE_MOTORS) || (cmd.flags & CMD_RESET_STOP))
+        s_stop_request = true;
 
     // Mode, flags, and velocity limits must still be
     // validated by the control/safety layer.
@@ -255,6 +262,7 @@ esp_err_t comms_init(comms_link_t link)
     s_cmd_valid = false;
     s_cmd_new = false;
     s_last_cmd_us = 0;
+    s_stop_request = false;
     s_rx_last_byte_us = 0;
 
     s_tx_len = 0;
@@ -435,4 +443,12 @@ esp_err_t comms_send_full_status(const full_status_t *status)
     s_tx_offset = 0;
     comms_flush_tx();
     return ESP_OK;
+}
+
+
+bool comms_take_stop_request(void)
+{
+    bool stop = s_stop_request;
+    s_stop_request = false;
+    return stop;
 }

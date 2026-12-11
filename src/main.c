@@ -13,6 +13,8 @@
 #include "io_battery.h"
 #include "io_sabertooth.h"
 #include "safety.h"
+#include "drive_control.h"
+#include "drive_config.h"
 
 #define PI_LINK COMMS_LINK_USB
 #define COMMAND_TIMEOUT_MS 250
@@ -23,7 +25,7 @@
 
 void app_main(void)
 {
-    // Stationary test: no nonzero motor commands.
+    // Motor output is locked until drive_config.h has verified calibration.
     bool motor_ok = io_sabertooth_init() == ESP_OK;
     io_shiftreg_init();
     ESP_ERROR_CHECK(comms_init(PI_LINK));
@@ -32,42 +34,89 @@ void app_main(void)
     bool ultrasonic_ok = io_ultrasonic_init() == ESP_OK;
     io_battery_init();
 
-    int64_t next_status = 0, next_battery = 0, next_stop = 0;
+    int64_t next_status = 0, next_battery = 0, next_motor = 0;
     bool stop_latched = true, reset_was_high = true;
+    pi_cmd_t latest = {0};
+    wheelchair_mode_t previous_mode = MODE_INVALID;
+    int16_t sent_motor1 = 0, sent_motor2 = 0;
+    bool drive_ready = drive_control_ready();
 
     while (1) {
+        // Check timeout before accepting new data, so a reconnect cannot
+        // silently resume an old movement.
+        if (comms_is_timed_out()) stop_latched = true;
         comms_poll();
+        bool stop_request = comms_take_stop_request();
+        pi_cmd_t cmd;
+        bool fresh = comms_get_latest_cmd(&cmd);
+        if (fresh) latest = cmd;
+
         io_inputs_t inputs = io_inputs_read();
         io_modeswitch_update(inputs.raw_bits);
         wheelchair_mode_t mode = io_modeswitch_get();
+        if (mode != previous_mode) stop_latched = true;
+        previous_mode = mode;
 
-        // Repeat zero commands without flooding the motor UART.
-        int64_t now = esp_timer_get_time();
-        if (now >= next_stop) {
-            if (io_sabertooth_stop() != ESP_OK) motor_ok = false;
-            next_stop = now + 20000;
-        }
-        io_sabertooth_poll();
         if (ultrasonic_ok) io_ultrasonic_update();
+        ultrasonic_ok = io_ultrasonic_is_ready();
 
         ultrasonic_reading_t us[ULTRASONIC_SENSOR_COUNT] = {0};
         for (int i = 0; i < ULTRASONIC_SENSOR_COUNT; i++)
             io_ultrasonic_get(i, &us[i]);
 
+        bool timed_out = comms_is_timed_out();
+        bool enabled = (latest.flags & CMD_ENABLE_MOTORS) != 0;
+        bool reset = (latest.flags & CMD_RESET_STOP) != 0;
+        bool mode_matches = latest.mode == (uint8_t)mode;
         uint8_t flags = safety_check(us,
-            inputs.deadman_pressed || inputs.sabertooth_fault,
-            comms_is_timed_out(), mode != MODE_INVALID);
-        if (flags || !motor_ok) stop_latched = true;
+            inputs.deadman_pressed || inputs.sabertooth_fault ||
+            inputs.joystick_conflict,
+            timed_out, mode != MODE_INVALID && mode_matches);
 
-        pi_cmd_t cmd;
-        if (comms_get_latest_cmd(&cmd)) {
-            bool reset = (cmd.flags & 2U) != 0;
-            bool neutral = cmd.linear_mmps == 0 && cmd.angular_milliradps == 0;
-            if (reset && !reset_was_high && neutral && !(cmd.flags & 1U)
-                && !flags && motor_ok && cmd.mode == (uint8_t)mode)
+        if (flags || !motor_ok || !ultrasonic_ok || !drive_ready)
+            stop_latched = true;
+        // Do not lose a stop if a later enable arrives in the same poll.
+        if (stop_request && enabled) stop_latched = true;
+
+        if (fresh) {
+            bool neutral = latest.linear_mmps == 0 && latest.angular_milliradps == 0;
+            if (reset && !reset_was_high && neutral && !enabled &&
+                inputs.joystick_raw == 0 && !flags && motor_ok &&
+                ultrasonic_ok && drive_ready)
                 stop_latched = false;
             reset_was_high = reset;
         }
+
+        int16_t linear = 0, angular = 0;
+        int16_t motor1 = 0, motor2 = 0;
+        if (drive_ready && motor_ok && ultrasonic_ok && !stop_latched &&
+            !flags && enabled && !reset && !stop_request) {
+            if (mode == MODE_MANUAL || mode == MODE_ASSISTED) {
+                linear = inputs.joystick_linear * JOYSTICK_SPEED_MMPS;
+                angular = inputs.joystick_turn * JOYSTICK_TURN_MRADPS;
+            } else if (mode == MODE_AUTONOMOUS) {
+                linear = latest.linear_mmps;
+                angular = latest.angular_milliradps;
+            }
+            drive_calculate(linear, angular, &motor1, &motor2);
+        }
+
+        // Send immediately on a change (especially stop); refresh every 20 ms.
+        int64_t now = esp_timer_get_time();
+        if (now >= next_motor || motor1 != sent_motor1 || motor2 != sent_motor2) {
+            if (io_sabertooth_set_motors(motor1, motor2) == ESP_OK) {
+                sent_motor1 = motor1;
+                sent_motor2 = motor2;
+            } else {
+                motor_ok = false;
+                stop_latched = true;
+                // Last successful command is not proof of actual motor output.
+                if (io_sabertooth_stop() == ESP_OK)
+                    sent_motor1 = sent_motor2 = 0;
+            }
+            next_motor = now + 20000;
+        }
+        io_sabertooth_poll();
 
         now = esp_timer_get_time();
         // ADC conversions can delay this loop; disabled for the first test.
@@ -81,7 +130,7 @@ void app_main(void)
             full_status_t status = {0};
             status.mode = (uint8_t)mode;
             status.input_bits = inputs.raw_bits;
-            status.safety_flags = flags | SAFETY_INHIBITED |
+            status.safety_flags = flags | (!drive_ready ? SAFETY_INHIBITED : 0) |
                 (stop_latched ? SAFETY_LATCHED : 0);
             status.fault_flags = (!motor_ok ? 1U : 0) |
                 (inputs.sabertooth_fault ? 2U : 0) |
@@ -106,6 +155,11 @@ void app_main(void)
             status.saber_valid = saber.valid_mask;
             for (int i = 0; i < 5; i++) status.saber_value[i] = saber.value[i];
             (void)comms_send_full_status(&status);
+            // Existing type 03 packet: requested velocity and last successful UART command.
+            (void)comms_send_motor_test(linear, angular, sent_motor1, sent_motor2,
+                (stop_latched ? 1U : 0) | (timed_out ? 2U : 0) |
+                (inputs.deadman_pressed ? 4U : 0) |
+                (inputs.sabertooth_fault ? 8U : 0) | (motor_ok ? 16U : 0));
             next_status = now + STATUS_INTERVAL_US;
         }
         TickType_t ticks = pdMS_TO_TICKS(5);

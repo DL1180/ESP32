@@ -13,6 +13,11 @@
 // Must match the version sent by the Pi.
 #define COMMS_PROTOCOL_VERSION   1
 #define COMMS_TYPE_MOTOR_TEST 0x03
+#define CMD_ENABLE_MOTORS (1U << 0)
+#define CMD_RESET_STOP    (1U << 1)
+
+// True if a disable/reset or invalid command arrived since the last check.
+bool comms_take_stop_request(void);
 
 esp_err_t comms_send_motor_test(
     int16_t linear_mmps,

@@ -39,3 +39,6 @@ void io_ultrasonic_update(void);
 // Returns false for a bad index or NULL pointer; otherwise copies the result.
 // Call init/update/get from the same task. Check out->valid before use.
 bool io_ultrasonic_get(uint8_t sensor_index, ultrasonic_reading_t *out);
+
+// False before successful initialization or after runtime I2C failure.
+bool io_ultrasonic_is_ready(void);

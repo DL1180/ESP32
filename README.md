@@ -2,13 +2,15 @@
 
 The XIAO ESP32-S3 reads the sensors and switches, communicates with the Sabertooth 2x32 and sends data to the Raspberry Pi 5.
 
+Motor calculations and command sending are implemented. Nonzero output is locked until the measured values in `src/drive_config.h` are filled in and the hardware safety checks are complete.
+
 [Full pin connections, sensor mapping and serial packet format](docs/wiring-and-packets.md)
 
 ## main.c
 
 Initializes the modules, reads the Pi commands and switches, updates the ultrasonic readings, checks safety and sends status back to the Pi.
 
-The loop requests a 5 ms delay. Zero motor commands are sent about every 20 ms, and status is sent about every 100 ms (10 Hz). Actual timing depends on the I2C, UART and task delays.
+The loop requests a 5 ms delay. Motor commands are sent when they change and refreshed about every 20 ms. Status is sent about every 100 ms (10 Hz). Actual timing depends on the I2C, UART and task delays.
 
 ## io_ultrasonic.c
 
@@ -93,7 +95,7 @@ Uses two 74HC165 shift registers to read 16 digital inputs using only three ESP3
 
 ## io_inputs.c
 
-Calls `io_shiftreg_read()` once per loop and separates the joystick, deadman and Sabertooth fault inputs. The joystick bits are returned as raw levels. LOW deadman and LOW Sabertooth fault are treated as stop signals; verify the actual hardware polarity.
+Calls `io_shiftreg_read()` once per loop and separates the joystick, deadman and Sabertooth fault inputs. The joystick bits are decoded into forward/reverse and left/right requests. The PCB inverter means a grounded direction contact should read HIGH; verify this on the assembled board. Opposite directions trigger a stop. LOW deadman and LOW Sabertooth fault are treated as stop signals; verify the actual hardware polarity.
 
 ## io_modeswitch.c
 
@@ -106,11 +108,11 @@ Reads bits 8–10 from the shift registers to determine the selected mode. Exact
 | 2 | Autonomous |
 | 3 | Invalid |
 
-The selected mode is sent to the Pi. Manual and assisted motor control are not implemented in the current build.
+Manual and assisted use the joystick; autonomous uses Pi velocity commands. For now all modes require a fresh Pi enable command and use the same conservative obstacle checks. Assisted mode has no additional steering assistance yet.
 
 ## io_deadman.c
 
-Reads the deadman switch through the shift register. Main uses `io_inputs.c` instead so it does not read the shift registers twice. The hardware E-stop must work independently of the ESP32.
+Reads the deadman switch through the shift register. Main uses `io_inputs.c` instead so it does not read the shift registers twice. The user presses the deadman to stop. LOW is treated as STOP and releasing it does not clear the stop latch. Verify the switch polarity and external bias, including the disconnected state. The hardware E-stop must work independently of the ESP32.
 
 ## io_sabertooth.c
 
@@ -139,7 +141,18 @@ Connect common ground and verify the S2 voltage conversion to 3.3 V before enabl
 
 Positive commands select forward, negative commands select reverse, and zero requests zero output. These are power commands, not measured speed. `io_sabertooth_stop()` calls `io_sabertooth_set_motors(0, 0)`. Invalid motor commands also request zero output.
 
-The original motor packet code is unchanged. Main currently sends only zero. Wheel direction, speed calibration, steering, braking and the driver's independent timeout still need verification. Sending a packet successfully does not prove the motors stopped.
+The original motor packet code is unchanged. Main sends the calculated motor commands only when enabled and safe. Wheel direction, speed calibration, braking and the driver's independent timeout still need verification. Sending a packet successfully does not prove the motors stopped.
+
+## drive_control.c
+
+Calculates the left and right wheel speeds from the requested linear and angular velocity:
+
+- Left = linear - angular × wheel spacing / 2
+- Right = linear + angular × wheel spacing / 2
+
+Angular velocity is converted from milliradians/s to radians/s. Each wheel speed is converted to a Sabertooth power command using its measured speed at the configured power limit. Both commands are scaled together if either exceeds the limit. This is an open-loop estimate, not encoder feedback.
+
+Set the measured wheel spacing, motor mapping, forward signs, speed at the power limit and joystick speed/turn rate in `src/drive_config.h`. The power limit starts at 15 (from the original bench code); it is not a validated safe speed. The remaining calibration values start unset and output is disabled. Do not enable until the independent E-stop, brake circuit, driver timeout, switch wiring and sensor coverage have been verified. No passenger during bench testing.
 
 ### Sabertooth readback
 
@@ -188,17 +201,17 @@ Checks the ultrasonic readings, deadman, Sabertooth fault, mode and Pi command t
 | All eight valid and ≥ 2.2 m | Clear obstacle flag |
 | Between thresholds | Keep previous obstacle flag |
 | Invalid reading | Block clearance |
-| Deadman or Sabertooth fault | Stop input flag |
+| Deadman, Sabertooth fault or conflicting joystick directions | Stop input flag |
 | No valid Pi command for 250 ms | Timeout flag |
 | Invalid mode | Mode flag |
 
-The obstacle flag starts set. The distances are provisional, not validated stopping distances. Main latches a stop when any safety flag is set or the motor UART fails. A reset requires a new reset edge, zero speed, motor enable OFF, matching mode and no active faults. Reset does not enable motion in this build.
+The obstacle flag starts set. The distances are provisional, not validated stopping distances. Main latches a stop when any safety flag is set or the motor UART fails. A reset requires a new reset edge, zero speed, motor enable OFF, neutral joystick, matching mode, valid calibration and no active faults. A separate enable command is required after reset. Changing modes, a timeout or pressing the deadman latches a stop.
 
 ## comms.c
 
 Receives commands from the Pi and checks the packet length, version and XOR checksum. It also checks for a command timeout.
 
-The ESP32 sends status packet type 04 about every 100 ms. It contains all eight distances, reading ages, switch states, battery and Sabertooth information, and safety flags. Distances are stored in meters in the ultrasonic module and sent as integer millimeters in the packet. The Pi parser needs to support type 04.
+The ESP32 sends status packet type 04 about every 100 ms. It contains all eight distances, reading ages, switch states, battery and Sabertooth information, and safety flags. Distances are stored in meters in the ultrasonic module and sent as integer millimeters in the packet. The Pi parser needs to support type 04. The existing type 03 motor-test packet also reports requested velocity and the last motor commands accepted by the UART (not measured speed). It is sent when the serial buffer permits.
 
 See the [packet format](docs/wiring-and-packets.md#pi-packet-format).
 

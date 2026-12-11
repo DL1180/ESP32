@@ -241,3 +241,9 @@ bool io_ultrasonic_get(uint8_t sensor_index, ultrasonic_reading_t *out)
     }
     return true;
 }
+
+
+bool io_ultrasonic_is_ready(void)
+{
+    return initialized;
+}
