@@ -187,13 +187,20 @@ Uses the ADS1115 ADC to measure battery voltage and the MCP73871 charger status 
 | AIN0 | Logic | 100k / 330k |
 | AIN1 | Drive | 100k / 13k |
 
-`read_batteries()` reads the two ADC channels and scales the values using the voltage divider ratios. `io_battery_update()` also reads PG, STAT1 and STAT2 from the shift-register inputs.
+io_battery_update() reads PG, STAT1 and STAT2 from the shift register every loop, even with ADC measurements disabled. ADC conversions are started and checked in later iterations rather than waiting in the control loop. Both voltages are updated together about once per second. Failed readings or readings older than 3 seconds are invalidated.
 
-Battery updates are disabled in main. Check the ADC supply and input limits first: the drive divider gives about 3.36 V at 29.2 V, and the logic divider gives about 3.22 V at 4.2 V. Verify charger status logic and resistor tolerances. Battery percentage remains unknown (255); voltage alone is not a calibrated SOC measurement.
+| Battery | Low warning | Clear warning |
+|---|---:|---:|
+| Drive | 24.0 V | 24.5 V |
+| Logic | 3.4 V | 3.5 V |
+
+These are provisional voltage warnings, not protection cutoffs. Separate thresholds prevent LED flicker. The MCP73871 low-battery indication is decoded when supported by the installed variant.
+
+ADC measurements remain disabled in main. Check the ADC supply and input limits first: the drive divider gives about 3.36 V at 29.2 V, and the logic divider gives about 3.22 V at 4.2 V. Disabling measurements does not electrically protect the ADC. Verify charger status pull-ups, voltage levels and resistor tolerances. Battery percentage remains unknown (255); voltage alone is not a calibrated SOC measurement.
 
 ## battery_led.c
 
-Controls two WS2812 LEDs using GPIO38, one for the drive battery and one for the logic battery. Green = normal, amber = low, blue = charging, red = fault. Not enabled in main yet.
+Controls two WS2812 LEDs using GPIO38, one for the drive battery and one for the logic battery. Main initializes the LEDs and updates them about every 100 ms. io_battery_update_leds() chooses green for normal, amber for low, blue for logic charging, red for fault and off for unknown. With ADC measurements disabled, the drive LED stays off; the logic LED uses charger status. Verify physical LED order and status signals.
 
 ## io_outputs.c
 
@@ -219,7 +226,7 @@ The obstacle flag starts set. The distances are provisional, not validated stopp
 
 Uses native USB Serial/JTAG for communication with the Raspberry Pi, normally through `/dev/ttyACM0`. Connect the XIAO USB-C port to a Pi USB port with a data cable. No separate Pi TX/RX wires are needed. The Sabertooth still uses UART1.
 
-Receives commands from the Pi and checks the packet length, version and XOR checksum. If no valid command arrives for 250 ms, the motor stop is latched. Do not mix text logs with binary packets.
+Uses one shared packet-sending function and a fixed-length command receiver. Checks packet length, version and XOR checksum. The existing packet types and payloads are unchanged. If no valid command arrives for 250 ms, the motor stop is latched. Do not mix text logs with binary packets.
 
 The ESP32 sends status packet type 04 about every 100 ms. It contains all eight distances, reading ages, switch states, battery and Sabertooth information, and safety flags. Distances are stored in meters in the ultrasonic module and sent as integer millimeters in the packet. The Pi parser needs to support type 04. The existing type 03 motor-test packet also reports requested velocity and the last motor commands accepted by the UART (not measured speed). It is sent when the serial buffer permits.
 

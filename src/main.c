@@ -11,6 +11,7 @@
 #include "io_i2c.h"
 #include "io_ultrasonic.h"
 #include "io_battery.h"
+#include "battery_led.h"
 #include "io_sabertooth.h"
 #include "safety.h"
 #include "drive_control.h"
@@ -18,8 +19,7 @@
 
 #define COMMAND_TIMEOUT_MS 250
 #define STATUS_INTERVAL_US 100000LL
-#define BATTERY_INTERVAL_US 1000000LL
-// Check the ADC input voltages before enabling this.
+// Verify the physical ADC input voltages before enabling measurements.
 #define READ_BATTERY_ADC 0
 
 void app_main(void)
@@ -32,8 +32,9 @@ void app_main(void)
     io_i2c_init();
     bool ultrasonic_ok = io_ultrasonic_init() == ESP_OK;
     io_battery_init();
+    bool battery_led_ok = battery_led_init() == ESP_OK;
 
-    int64_t next_status = 0, next_battery = 0, next_motor = 0;
+    int64_t next_status = 0, next_motor = 0;
     bool stop_latched = true, reset_was_high = true;
     pi_cmd_t latest = {0};
     wheelchair_mode_t previous_mode = MODE_INVALID;
@@ -117,13 +118,11 @@ void app_main(void)
         }
         io_sabertooth_poll();
 
+        // Decode charger pins every loop; advance ADC conversion when enabled.
+        io_battery_update(inputs.raw_bits, READ_BATTERY_ADC);
         now = esp_timer_get_time();
-        // ADC conversions can delay this loop; disabled for the first test.
-        if (READ_BATTERY_ADC && now >= next_battery) {
-            io_battery_update(inputs.raw_bits);
-            next_battery = now + BATTERY_INTERVAL_US;
-        }
         if (now >= next_status) {
+            if (battery_led_ok) (void)io_battery_update_leds();
             battery_status_t battery = io_battery_get();
             sabertooth_readings_t saber = io_sabertooth_get();
             full_status_t status = {0};

@@ -67,7 +67,7 @@ Command flags: bit 0 = motor enable, bit 1 = reset. Type 02 remains available. M
 | Field | Meaning |
 |---|---|
 | Distance or age = 65535 | Invalid; divide valid distances by 1000 for meters. |
-| Battery flags bits 0–4 | ADC valid, charger present, charging, complete, fault. Charger flags unavailable with ADC disabled. |
+| Battery flags bits 0–4 | ADC valid, charger present, charging, complete, fault. Charger flags update even with ADC disabled. Low-battery and ADC-fault states are internal to the ESP32 LED logic; no new packet fields. |
 | SOC = 255 | Unknown. |
 | Sabertooth valid bits 0–4 | Match the five Sabertooth values in order. |
 | Safety bits 0–6 | Obstacle, invalid sensor, stop input, timeout, invalid mode, latched stop, motor inhibited. |

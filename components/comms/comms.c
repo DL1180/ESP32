@@ -1,429 +1,177 @@
 #include "comms.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_timer.h"
-
 #include <stddef.h>
 #include <string.h>
 
-#define COMMS_RX_BUF_SIZE          256
-#define COMMS_USB_TX_BUF_SIZE      256
+#define USB_BUFFER_SIZE 256
+#define RX_TIMEOUT_US 100000LL
+#define RX_CHUNKS_PER_POLL 4
+#define COMMAND_FRAME_SIZE (sizeof(pi_cmd_t) + 4)
 
-// Starting value for bench testing; tune for your control system.
-#define COMMS_DEFAULT_TIMEOUT_MS   500
-
-// Discard an incomplete packet after a gap this long.
-#define COMMS_RX_TIMEOUT_MS        100
-
-// Keep the amount of RX work bounded per poll.
-#define COMMS_RX_CHUNKS_PER_POLL   4
-
-// Confirm that both payloads fit in the one-byte length field.
-_Static_assert(sizeof(pi_cmd_t) == 7,
-               "Pi command layout changed");
-
-_Static_assert(sizeof(esp_status_t) == 19,
-               "ESP status layout changed");
-
-// ---- USB connection ----
-static bool s_initialized = false;
-
-// ---- RX state machine ----
-typedef enum {
-    RX_WAIT_START = 0,
-    RX_WAIT_TYPE,
-    RX_WAIT_LEN,
-    RX_WAIT_PAYLOAD,
-    RX_WAIT_CHK
-} rx_state_t;
-
-static rx_state_t s_rx_state = RX_WAIT_START;
-static uint8_t s_rx_type = 0;
-static uint8_t s_rx_len = 0;
-static uint8_t s_rx_buf[COMMS_RX_BUF_SIZE];
-static uint8_t s_rx_index = 0;
-static uint8_t s_rx_chk = 0;
-static int64_t s_rx_last_byte_us = 0;
-
-// ---- Latest command from Pi ----
-static pi_cmd_t s_latest_cmd;
-static bool s_cmd_valid = false;
-static bool s_cmd_new = false;
-static bool s_stop_request = false;
-static int64_t s_last_cmd_us = 0;
-
-static uint32_t s_timeout_ms = COMMS_DEFAULT_TIMEOUT_MS;
-
-// ---- Pending status packet ----
+_Static_assert(sizeof(pi_cmd_t) == 7, "Command layout changed");
+_Static_assert(sizeof(esp_status_t) == 19, "Legacy status layout changed");
 _Static_assert(sizeof(full_status_t) == 55, "Full status layout changed");
-static uint8_t s_tx_frame[3 + sizeof(full_status_t) + 1];
-static size_t s_tx_len = 0;
-static size_t s_tx_offset = 0;
 
-// ---- USB Serial/JTAG ----
+static bool initialized, cmd_valid, cmd_new, stop_request;
+static pi_cmd_t latest_cmd;
+static uint32_t timeout_ms = 500; // main sets 250 ms
+static int64_t last_cmd_us, last_byte_us;
+static uint8_t rx[COMMAND_FRAME_SIZE];
+static size_t rx_used;
+static uint8_t tx[sizeof(full_status_t) + 4];
+static size_t tx_len, tx_offset;
 
-static int comms_read_bytes(uint8_t *data, size_t len)
+static uint8_t checksum(const uint8_t *data, size_t len)
 {
-    return usb_serial_jtag_read_bytes(data, len, 0);
+    uint8_t value = 0;
+    for (size_t i = 0; i < len; i++) value ^= data[i];
+    return value;
 }
 
-static int comms_write_bytes(const uint8_t *data, size_t len)
+static void flush_tx(void)
 {
-    return usb_serial_jtag_write_bytes(data, len, 0);
+    if (!tx_len) return;
+    int n = usb_serial_jtag_write_bytes(tx + tx_offset, tx_len - tx_offset, 0);
+    if (n <= 0) return;
+    tx_offset += (size_t)n;
+    if (tx_offset >= tx_len) tx_len = tx_offset = 0;
 }
 
-// ---- Packet helpers ----
-
-static uint8_t comms_calc_chk(const uint8_t *data, size_t len)
+// All outgoing packets share the same header, version and checksum.
+static esp_err_t send_packet(uint8_t type, const void *payload, size_t len)
 {
-    uint8_t chk = 0;
-
-    for (size_t i = 0; i < len; i++) {
-        chk ^= data[i];
-    }
-
-    return chk;
+    if (!payload || !len || len > sizeof(tx) - 4) return ESP_ERR_INVALID_ARG;
+    if (!initialized) return ESP_ERR_INVALID_STATE;
+    flush_tx();
+    if (tx_len) return ESP_ERR_NO_MEM; // Preserve a partially sent packet.
+    tx[0] = COMMS_START_BYTE;
+    tx[1] = type;
+    tx[2] = (uint8_t)len;
+    memcpy(tx + 3, payload, len);
+    tx[3] = COMMS_PROTOCOL_VERSION;
+    tx[3 + len] = checksum(tx, 3 + len);
+    tx_len = len + 4;
+    tx_offset = 0;
+    flush_tx();
+    return ESP_OK;
 }
 
-static void comms_reset_rx(void)
+static void accept_command(void)
 {
-    s_rx_state = RX_WAIT_START;
-    s_rx_type = 0;
-    s_rx_len = 0;
-    s_rx_index = 0;
-    s_rx_chk = 0;
-}
-
-static void comms_flush_tx(void)
-{
-    if (s_tx_len == 0) {
-        return;
-    }
-
-    size_t remaining = s_tx_len - s_tx_offset;
-
-    int n = comms_write_bytes(
-        &s_tx_frame[s_tx_offset],
-        remaining
-    );
-
-    if (n <= 0) {
-        // Keep the pending bytes for the next poll.
-        return;
-    }
-
-    s_tx_offset += (size_t)n;
-
-    if (s_tx_offset >= s_tx_len) {
-        s_tx_len = 0;
-        s_tx_offset = 0;
-    }
-}
-
-static void comms_handle_packet(
-    uint8_t type,
-    const uint8_t *payload,
-    uint8_t len)
-{
-    if (type != COMMS_TYPE_CMD ||
-        len != sizeof(pi_cmd_t)) {
-        return;
-    }
-
     pi_cmd_t cmd;
-    memcpy(&cmd, payload, sizeof(cmd));
-
-    // Reject invalid commands and remember stop requests even in a batch.
+    memcpy(&cmd, rx + 3, sizeof(cmd));
     if (cmd.version != COMMS_PROTOCOL_VERSION || cmd.mode > 2 ||
         (cmd.flags & ~(CMD_ENABLE_MOTORS | CMD_RESET_STOP))) {
-        s_stop_request = true;
-        s_cmd_valid = false;
-        s_cmd_new = false;
+        stop_request = true;
+        cmd_valid = cmd_new = false;
         return;
     }
+    // Remember a stop even if another command follows in the same poll.
     if (!(cmd.flags & CMD_ENABLE_MOTORS) || (cmd.flags & CMD_RESET_STOP))
-        s_stop_request = true;
-
-    // Mode, flags, and velocity limits must still be
-    // validated by the control/safety layer.
-    s_latest_cmd = cmd;
-    s_cmd_valid = true;
-    s_cmd_new = true;
-    s_last_cmd_us = esp_timer_get_time();
+        stop_request = true;
+    latest_cmd = cmd;
+    cmd_valid = cmd_new = true;
+    last_cmd_us = esp_timer_get_time();
 }
 
-static void comms_process_byte(uint8_t b)
+// Only one fixed-length command packet is accepted from the Pi.
+static void receive_byte(uint8_t b)
 {
-    switch (s_rx_state) {
-    case RX_WAIT_START:
-        if (b == COMMS_START_BYTE) {
-            s_rx_state = RX_WAIT_TYPE;
-            s_rx_chk = b;
-        }
-        break;
-
-    case RX_WAIT_TYPE:
-        s_rx_type = b;
-        s_rx_chk ^= b;
-        s_rx_state = RX_WAIT_LEN;
-        break;
-
-    case RX_WAIT_LEN:
-        s_rx_len = b;
-        s_rx_chk ^= b;
-
-        // Only command packets are accepted from the Pi.
-        if (s_rx_type != COMMS_TYPE_CMD ||
-            s_rx_len != sizeof(pi_cmd_t)) {
-            comms_reset_rx();
-        } else {
-            s_rx_index = 0;
-            s_rx_state = RX_WAIT_PAYLOAD;
-        }
-        break;
-
-    case RX_WAIT_PAYLOAD:
-        s_rx_buf[s_rx_index++] = b;
-        s_rx_chk ^= b;
-
-        if (s_rx_index >= s_rx_len) {
-            s_rx_state = RX_WAIT_CHK;
-        }
-        break;
-
-    case RX_WAIT_CHK: {
-        bool checksum_ok = (b == s_rx_chk);
-
-        if (checksum_ok) {
-            comms_handle_packet(
-                s_rx_type,
-                s_rx_buf,
-                s_rx_len
-            );
-        }
-
-        comms_reset_rx();
-
-        // A failed checksum byte might actually be the
-        // start of the next packet after a missing byte.
-        if (!checksum_ok && b == COMMS_START_BYTE) {
-            s_rx_state = RX_WAIT_TYPE;
-            s_rx_chk = b;
-        }
-        break;
-    }
-
-    default:
-        comms_reset_rx();
-        break;
+    if (!rx_used && b != COMMS_START_BYTE) return;
+    rx[rx_used++] = b;
+    if (rx_used == 3 && (rx[1] != COMMS_TYPE_CMD || rx[2] != sizeof(pi_cmd_t))) {
+        rx_used = 0;
+    } else if (rx_used == sizeof(rx)) {
+        bool valid = checksum(rx, sizeof(rx) - 1) == b;
+        if (valid) accept_command();
+        rx_used = 0;
+        // A failed checksum byte may be the start of the next frame.
+        if (!valid && b == COMMS_START_BYTE) rx[rx_used++] = b;
     }
 }
-
-// ---- Public API implementation ----
 
 esp_err_t comms_init(void)
 {
-    if (s_initialized) return ESP_OK;
-
+    if (initialized) return ESP_OK;
     usb_serial_jtag_driver_config_t cfg = {
-        .rx_buffer_size = COMMS_RX_BUF_SIZE,
-        .tx_buffer_size = COMMS_USB_TX_BUF_SIZE,
+        .rx_buffer_size = USB_BUFFER_SIZE,
+        .tx_buffer_size = USB_BUFFER_SIZE,
     };
     esp_err_t err = usb_serial_jtag_driver_install(&cfg);
     if (err != ESP_OK) return err;
-
-    comms_reset_rx();
-
-    memset(&s_latest_cmd, 0, sizeof(s_latest_cmd));
-    s_cmd_valid = false;
-    s_cmd_new = false;
-    s_last_cmd_us = 0;
-    s_stop_request = false;
-    s_rx_last_byte_us = 0;
-
-    s_tx_len = 0;
-    s_tx_offset = 0;
-
-    s_initialized = true;
+    initialized = true;
     return ESP_OK;
 }
 
 void comms_poll(void)
 {
-    if (!s_initialized) {
-        return;
-    }
-
-    int64_t now_us = esp_timer_get_time();
-
-    if (s_rx_state != RX_WAIT_START &&
-        now_us - s_rx_last_byte_us >=
-            (int64_t)COMMS_RX_TIMEOUT_MS * 1000) {
-        comms_reset_rx();
-    }
-
+    if (!initialized) return;
+    if (rx_used && esp_timer_get_time() - last_byte_us >= RX_TIMEOUT_US)
+        rx_used = 0;
     uint8_t buf[64];
-
-    for (int chunk = 0;
-         chunk < COMMS_RX_CHUNKS_PER_POLL;
-         chunk++) {
-        int n = comms_read_bytes(buf, sizeof(buf));
-
-        if (n <= 0) {
-            break;
-        }
-
+    // Bound work per poll so serial traffic cannot monopolize the loop.
+    for (int chunk = 0; chunk < RX_CHUNKS_PER_POLL; chunk++) {
+        int n = usb_serial_jtag_read_bytes(buf, sizeof(buf), 0);
+        if (n <= 0) break;
         for (int i = 0; i < n; i++) {
-            s_rx_last_byte_us = esp_timer_get_time();
-            comms_process_byte(buf[i]);
+            last_byte_us = esp_timer_get_time();
+            receive_byte(buf[i]);
         }
     }
-
-    // Never deliver an expired command as a new command.
-    if (comms_is_timed_out()) {
-        s_cmd_new = false;
-    }
-
-    comms_flush_tx();
+    if (comms_is_timed_out()) cmd_new = false;
+    flush_tx();
 }
 
 bool comms_is_timed_out(void)
 {
-    if (!s_initialized || !s_cmd_valid) {
-        return true;
-    }
-
-    int64_t age_us = esp_timer_get_time() - s_last_cmd_us;
-
-    return age_us >= (int64_t)s_timeout_ms * 1000;
+    return !initialized || !cmd_valid ||
+        esp_timer_get_time() - last_cmd_us >= (int64_t)timeout_ms * 1000;
 }
 
-esp_err_t comms_set_timeout(uint32_t timeout_ms)
+esp_err_t comms_set_timeout(uint32_t ms)
 {
-    if (timeout_ms == 0) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    s_timeout_ms = timeout_ms;
+    if (!ms) return ESP_ERR_INVALID_ARG;
+    timeout_ms = ms;
     return ESP_OK;
 }
 
 bool comms_get_latest_cmd(pi_cmd_t *out)
 {
-    if (!out || !s_cmd_new || comms_is_timed_out()) {
-        return false;
-    }
-
-    *out = s_latest_cmd;
-    s_cmd_new = false;
+    if (!out || !cmd_new || comms_is_timed_out()) return false;
+    *out = latest_cmd;
+    cmd_new = false;
     return true;
 }
 
+bool comms_take_stop_request(void)
+{
+    bool stop = stop_request;
+    stop_request = false;
+    return stop;
+}
+
+// Retain the old API for compatibility; active main uses type 04 and 03.
 esp_err_t comms_send_status(const esp_status_t *status)
 {
-    if (!status) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    if (!s_initialized) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    comms_flush_tx();
-
-    if (s_tx_len != 0) {
-        // Do not overwrite a partially transmitted packet.
-        return ESP_ERR_NO_MEM;
-    }
-
-    esp_status_t payload = *status;
-    payload.version = COMMS_PROTOCOL_VERSION;
-
-    uint8_t len = (uint8_t)sizeof(payload);
-    size_t idx = 0;
-
-    s_tx_frame[idx++] = COMMS_START_BYTE;
-    s_tx_frame[idx++] = COMMS_TYPE_STATUS;
-    s_tx_frame[idx++] = len;
-
-    memcpy(&s_tx_frame[idx], &payload, len);
-    idx += len;
-
-    uint8_t chk = comms_calc_chk(s_tx_frame, idx);
-    s_tx_frame[idx++] = chk;
-
-    s_tx_len = idx;
-    s_tx_offset = 0;
-
-    comms_flush_tx();
-    return ESP_OK;
-}
-esp_err_t comms_send_motor_test(
-    int16_t linear_mmps,
-    int16_t angular_milliradps,
-    int16_t motor1,
-    int16_t motor2,
-    uint8_t status_flags)
-{
-    if (!s_initialized) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    comms_flush_tx();
-    if (s_tx_len != 0) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    const int16_t values[] = {
-        linear_mmps, angular_milliradps, motor1, motor2
-    };
-
-    size_t idx = 0;
-    s_tx_frame[idx++] = COMMS_START_BYTE;
-    s_tx_frame[idx++] = COMMS_TYPE_MOTOR_TEST;
-    s_tx_frame[idx++] = 10;  // Version + four int16 values + flags
-    s_tx_frame[idx++] = COMMS_PROTOCOL_VERSION;
-
-    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
-        uint16_t value = (uint16_t)values[i];
-        s_tx_frame[idx++] = (uint8_t)(value & 0xFF);
-        s_tx_frame[idx++] = (uint8_t)(value >> 8);
-    }
-
-    s_tx_frame[idx++] = status_flags;
-    uint8_t checksum = comms_calc_chk(s_tx_frame, idx);
-    s_tx_frame[idx++] = checksum;
-
-    s_tx_len = idx;
-    s_tx_offset = 0;
-    comms_flush_tx();
-    return ESP_OK;
+    return send_packet(COMMS_TYPE_STATUS, status, sizeof(*status));
 }
 
 esp_err_t comms_send_full_status(const full_status_t *status)
 {
-    if (!status) return ESP_ERR_INVALID_ARG;
-    if (!s_initialized) return ESP_ERR_INVALID_STATE;
-    comms_flush_tx();
-    if (s_tx_len != 0) return ESP_ERR_NO_MEM;
-
-    full_status_t payload = *status;
-    payload.version = COMMS_PROTOCOL_VERSION;
-    s_tx_frame[0] = COMMS_START_BYTE;
-    s_tx_frame[1] = COMMS_TYPE_FULL_STATUS;
-    s_tx_frame[2] = sizeof(payload);
-    memcpy(s_tx_frame + 3, &payload, sizeof(payload));
-    s_tx_len = 3 + sizeof(payload);
-    s_tx_frame[s_tx_len] = comms_calc_chk(s_tx_frame, s_tx_len);
-    s_tx_len++;
-    s_tx_offset = 0;
-    comms_flush_tx();
-    return ESP_OK;
+    return send_packet(COMMS_TYPE_FULL_STATUS, status, sizeof(*status));
 }
 
-
-bool comms_take_stop_request(void)
+esp_err_t comms_send_motor_test(int16_t linear_mmps, int16_t angular_milliradps,
+                               int16_t motor1, int16_t motor2, uint8_t flags)
 {
-    bool stop = s_stop_request;
-    s_stop_request = false;
-    return stop;
+    const int16_t values[] = {linear_mmps, angular_milliradps, motor1, motor2};
+    uint8_t payload[10] = {COMMS_PROTOCOL_VERSION};
+    for (size_t i = 0; i < 4; i++) {
+        uint16_t value = (uint16_t)values[i];
+        payload[1 + 2*i] = (uint8_t)value;
+        payload[2 + 2*i] = (uint8_t)(value >> 8);
+    }
+    payload[9] = flags;
+    return send_packet(COMMS_TYPE_MOTOR_TEST, payload, sizeof(payload));
 }
