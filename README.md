@@ -2,8 +2,6 @@
 
 The XIAO ESP32-S3 reads the sensors and switches, communicates with the Sabertooth 2x32 and sends data to the Raspberry Pi 5.
 
-The current firmware is for stationary testing. Both motor commands stay at zero. Keep the hardware E-stop active and motion physically inhibited.
-
 [Full pin connections, sensor mapping and serial packet format](docs/wiring-and-packets.md)
 
 ## main.c
