@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "io_ultrasonic.c"
+    SRCS "io_ultrasonic.c" "ultrasonic_echo.c"
     INCLUDE_DIRS "."
     REQUIRES
         io_i2c

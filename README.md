@@ -12,7 +12,10 @@ Initializes the modules, reads the Pi commands and switches, updates the ultraso
 
 The loop requests a 5 ms delay. Motor commands are sent when they change and refreshed about every 20 ms. Status is sent about every 100 ms (10 Hz). Actual timing depends on the I2C, UART and task delays.
 
-## io_ultrasonic.c
+## io_ultrasonic.c and ultrasonic_echo.c
+
+`io_ultrasonic.c` selects each sensor and triggers it in sequence. `ultrasonic_echo.c` records the HIGH/LOW timing using a GPIO interrupt. The public functions and the safety-related timeouts are unchanged.
+
 
 | Component | Function |
 |---|---|
