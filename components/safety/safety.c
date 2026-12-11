@@ -1,12 +1,14 @@
 #include "safety.h"
 
-uint8_t safety_check(const ultrasonic_reading_t readings[8],
+uint8_t safety_check(const ultrasonic_reading_t readings[ULTRASONIC_SENSOR_COUNT],
                      bool stop_input, bool timeout, bool mode_valid)
 {
     static bool obstacle = true;
     bool close = false, all_clear = true, invalid = false;
     for (int i = 0; i < ULTRASONIC_SENSOR_COUNT; i++) {
-        if (!readings[i].valid) {
+        if (!readings[i].valid ||
+            !(readings[i].distance_m >= ULTRASONIC_MIN_DISTANCE_M &&
+              readings[i].distance_m <= ULTRASONIC_MAX_DISTANCE_M)) {
             invalid = true;
             all_clear = false;
         } else {

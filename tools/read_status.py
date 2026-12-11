@@ -42,6 +42,8 @@ def main():
                 for i, d in enumerate(v[5:13])
             )
             battery = f"drive={v[21]/1000:.2f} V logic={v[22]/1000:.2f} V" if v[23] & 1 else "ADC unavailable"
+            charger = "FAULT" if v[23] & 16 else "COMPLETE" if v[23] & 8 else "CHARGING" if v[23] & 4 else "PRESENT" if v[23] & 2 else "NO INPUT"
+            battery += f" charger={charger} SOC={v[24] if v[24] != 255 else 'NA'}"
             names = ("battery V", "M1 A", "M2 A", "M1 C", "M2 C")
             saber = " ".join(f"{name}={v[26+i]/(10 if i<3 else 1):.1f}" if v[25] & (1<<i) else f"{name}=NA" for i,name in enumerate(names))
             directions = "+".join(name for i, name in enumerate(("UP", "LEFT", "DOWN", "RIGHT")) if v[4] & (1 << i)) or "NEUTRAL"

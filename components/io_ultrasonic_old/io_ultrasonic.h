@@ -5,6 +5,8 @@
 #include "esp_err.h"
 
 #define ULTRASONIC_SENSOR_COUNT 8
+#define ULTRASONIC_MIN_DISTANCE_M 0.02f
+#define ULTRASONIC_MAX_DISTANCE_M 4.0f
 
 // MCP23008 at 0x20 sends the eight TRIG signals.
 // 74HC151 selects one ECHO signal for ESP32 GPIO4.

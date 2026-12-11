@@ -2,7 +2,7 @@
 
 The XIAO ESP32-S3 reads the sensors and switches, communicates with the Sabertooth 2x32 and sends data to the Raspberry Pi 5.
 
-Motor calculations and command sending are implemented. Nonzero output is locked until the measured values in `src/drive_config.h` are filled in and the hardware safety checks are complete.
+Motor calculations and command sending are implemented. Nonzero output is locked until the measured values in `components/drive_control/drive_config.h` are filled in and the hardware safety checks are complete.
 
 [Full pin connections, sensor mapping and serial packet format](docs/wiring-and-packets.md)
 
@@ -58,7 +58,7 @@ float distance_m = width_us * 0.0001715f;
 
 The calculation uses the speed of sound (343 m/s), divided by two because sound travels to the object and back. The distance and timestamp are saved for each sensor. `io_ultrasonic_get()` returns the latest reading.
 
-The code keeps the previous valid reading while waiting for a new echo. Failed echoes, distances outside 0.02–4 m and readings at least 1 second old are invalid. An I2C trigger error stops measurements and invalidates all eight readings until reinitialization. No echo does not mean the path is clear.
+The code keeps the previous valid reading while waiting for a new echo. Failed echoes, distances outside 0.02–4 m and readings at least 1 second old are invalid. A mux GPIO, echo interrupt setup or I2C trigger error stops measurements and invalidates all eight readings until reinitialization. No echo does not mean the path is clear.
 
 Check that the 74HC151 enable pin (pin 7) is LOW, that its non-inverted output is used, and that the ECHO voltage and connector wiring are correct.
 
@@ -146,6 +146,8 @@ The original motor packet code is unchanged. Main sends the calculated motor com
 
 ## drive_control.c
 
+Located in `components/drive_control/` with its header and configuration. `main.c` uses this component to calculate motor commands; `io_sabertooth.c` sends them.
+
 Calculates the left and right wheel speeds from the requested linear and angular velocity:
 
 - Left = linear - angular × wheel spacing / 2
@@ -153,7 +155,7 @@ Calculates the left and right wheel speeds from the requested linear and angular
 
 Angular velocity is converted from milliradians/s to radians/s. Each wheel speed is converted to a Sabertooth power command using its measured speed at the configured power limit. Both commands are scaled together if either exceeds the limit. This is an open-loop estimate, not encoder feedback.
 
-Set the measured wheel spacing, motor mapping, forward signs, speed at the power limit and joystick speed/turn rate in `src/drive_config.h`. The power limit starts at 15 (from the original bench code); it is not a validated safe speed. The motors are two 24 V, 300 W, 100 RPM worm gearmotors. With assumed direct drive to 24-inch wheels, the ideal speed at command 15 is about 377 mm/s; this is not measured calibration.
+Set the measured wheel spacing, motor mapping, forward signs, speed at the power limit and joystick speed/turn rate in `components/drive_control/drive_config.h`. The power limit starts at 15 (from the original bench code); it is not a validated safe speed. The motors are two 24 V, 300 W, 100 RPM worm gearmotors. With assumed direct drive to 24-inch wheels, the ideal speed at command 15 is about 377 mm/s; this is not measured calibration.
 
 | Parameter | Initial value |
 |---|---|
@@ -177,7 +179,7 @@ The velocity limits bound requests, not actual speed. Motor output remains disab
 | M1: gett | Driver temperature for M1 (°C) |
 | M2: gett | Driver temperature for M2 (°C) |
 
-Motor current is not battery current, and driver temperature is not motor temperature. Feedback is enabled by default; the parser expects documented plain-text replies without an extra checksum. These values are monitoring data, not wheel speed feedback or automatic current/temperature protection. The combined legacy motor commands and plain-text queries, driver timeout and brake behavior must be verified on the bench before enabling nonzero motor output.
+Motor current is not battery current, and driver temperature is not motor temperature. Feedback is enabled by default; the parser expects documented plain-text replies without an extra checksum. These values are monitoring data, not wheel speed feedback or automatic current/temperature protection. In DEScribe verify packet/plain-text serial mode, address 128, 9600 baud and both command sets. The combined legacy motor commands and plain-text queries, independent finite driver timeout, battery protection, current limit and brake behavior must be verified on the bench before enabling nonzero motor output.
 
 [Sabertooth 2x32 manual](https://www.dimensionengineering.com/datasheets/Sabertooth2x32.pdf)
 
@@ -223,7 +225,7 @@ Checks the ultrasonic readings, deadman, Sabertooth fault, mode and Pi command t
 | No valid Pi command for 250 ms | Timeout flag |
 | Invalid mode | Mode flag |
 
-The obstacle flag starts set. The distances are provisional, not validated stopping distances. Main latches a stop when any safety flag is set or the motor UART fails. A reset requires a new reset edge, zero speed, motor enable OFF, neutral joystick, matching mode, valid calibration and no active faults. A separate enable command is required after reset. Changing modes, a timeout or pressing the deadman latches a stop.
+The obstacle flag starts set. The distances are provisional, not validated stopping distances. Main latches a stop when any safety flag is set or the motor UART fails. A reset requires a new reset edge, zero speed, motor enable OFF, neutral joystick, matching mode, valid calibration and no active faults. A separate enable command is required after reset. Changing modes, a timeout, pressing the deadman or receiving an explicit disable command latches a stop. After a neutral reset with enable OFF, send a separate enable command with reset OFF; another plain disable requires a new reset.
 
 ## comms.c
 

@@ -34,7 +34,7 @@ static void fail(esp_err_t err)
     waiting = ready = false;
     for (int i = 0; i < ULTRASONIC_SENSOR_COUNT; i++)
         readings[i].valid = false;
-    ESP_LOGE("ultrasonic", "I2C error %s; reinitialize after fixing bus",
+    ESP_LOGE("ultrasonic", "Sensor I/O error %s; reinitialize after fixing hardware",
              esp_err_to_name(err));
 }
 
@@ -81,7 +81,8 @@ static void finish_measurement(int64_t now)
 
     if (complete && fall > rise && fall <= echo_deadline) {
         float meters = (fall - rise) * 0.0001715f;
-        if (meters >= 0.02f && meters <= 4.0f) {
+        if (meters >= ULTRASONIC_MIN_DISTANCE_M &&
+            meters <= ULTRASONIC_MAX_DISTANCE_M) {
             readings[active_sensor].distance_m = meters;
             readings[active_sensor].measured_us = fall;
             readings[active_sensor].valid = true;
@@ -95,15 +96,23 @@ static void trigger_sensor(void)
     next_sensor = (next_sensor + 1) % ULTRASONIC_SENSOR_COUNT;
 
     uint8_t ch = channels[active_sensor];
-    gpio_set_level(PIN_S0, ch & 1);
-    gpio_set_level(PIN_S1, (ch >> 1) & 1);
-    gpio_set_level(PIN_S2, (ch >> 2) & 1);
+    esp_err_t err = gpio_set_level(PIN_S0, ch & 1);
+    if (err == ESP_OK) err = gpio_set_level(PIN_S1, (ch >> 1) & 1);
+    if (err == ESP_OK) err = gpio_set_level(PIN_S2, (ch >> 2) & 1);
+    if (err != ESP_OK) {
+        fail(err);
+        return;
+    }
     esp_rom_delay_us(5);
 
     next_trigger = esp_timer_get_time() + QUIET_US;
-    if (gpio_get_level(PIN_ECHO) ||
-        ultrasonic_echo_start() != ESP_OK) {
+    if (gpio_get_level(PIN_ECHO)) {
         readings[active_sensor].valid = false;
+        return;
+    }
+    err = ultrasonic_echo_start();
+    if (err != ESP_OK) {
+        fail(err);
         return;
     }
 
@@ -111,7 +120,7 @@ static void trigger_sensor(void)
     waiting = true;
 
     uint8_t bit = (uint8_t)(1U << (7 - active_sensor));
-    esp_err_t err = io_i2c_write_reg(MCP_ADDR, MCP_OLAT, bit);
+    err = io_i2c_write_reg(MCP_ADDR, MCP_OLAT, bit);
     if (err == ESP_OK) esp_rom_delay_us(10);
     // Clear output even when HIGH write fails; do not keep firing on I2C error.
     esp_err_t clear_err = io_i2c_write_reg(MCP_ADDR, MCP_OLAT, 0);

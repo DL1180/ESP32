@@ -81,7 +81,15 @@ static void receive_byte(uint8_t b)
     if (!rx_used && b != COMMS_START_BYTE) return;
     rx[rx_used++] = b;
     if (rx_used == 3 && (rx[1] != COMMS_TYPE_CMD || rx[2] != sizeof(pi_cmd_t))) {
-        rx_used = 0;
+        // Preserve a possible new start byte inside a malformed header.
+        if (rx[1] == COMMS_START_BYTE && b == COMMS_TYPE_CMD) {
+            rx[0] = COMMS_START_BYTE;
+            rx[1] = COMMS_TYPE_CMD;
+            rx_used = 2;
+        } else {
+            rx_used = 0;
+            if (b == COMMS_START_BYTE) rx[rx_used++] = b;
+        }
     } else if (rx_used == sizeof(rx)) {
         bool valid = checksum(rx, sizeof(rx) - 1) == b;
         if (valid) accept_command();

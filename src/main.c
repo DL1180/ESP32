@@ -75,8 +75,10 @@ void app_main(void)
 
         if (flags || !motor_ok || !ultrasonic_ok || !drive_ready)
             stop_latched = true;
-        // Do not lose a stop if a later enable arrives in the same poll.
-        if (stop_request && enabled) stop_latched = true;
+        // An explicit disable latches STOP. A neutral reset is separate.
+        // Also retain a stop if a later enable arrives in the same poll.
+        if ((!enabled && !reset) || (stop_request && enabled))
+            stop_latched = true;
 
         if (fresh) {
             bool neutral = latest.linear_mmps == 0 && latest.angular_milliradps == 0;

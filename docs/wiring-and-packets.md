@@ -52,7 +52,7 @@ Checksum includes AA and every preceding byte. Multi-byte fields are little-endi
 | 01 | Pi → ESP32 | 7 bytes: version, mode, flags, int16 linear mm/s, int16 angular millirad/s. |
 | 04 | ESP32 → Pi | 55 bytes: full status below. |
 
-Command flags: bit 0 = motor enable, bit 1 = reset. Type 02 remains available. Main sends type 04 and attempts type 03 (10 bytes: version, requested linear/angular velocity, last successful UART M1/M2 commands as four int16 values, flags). Type 03 flags: latched, timeout, deadman, driver fault, UART OK (bits 0–4). These commands are not motor speed feedback.
+Command flags: bit 0 = motor enable, bit 1 = reset. Flags 0 (disable) latch a stop. To reset, first send a neutral disable with reset LOW, then a neutral reset (flags 2) with matching mode and no faults. After the reset is acknowledged by the cleared latch, send a separate enable (flags 1). Another plain disable requires a new reset. Type 02 remains available. Main sends type 04 and attempts type 03 (10 bytes: version, requested linear/angular velocity, last successful UART M1/M2 commands as four int16 values, flags). Type 03 flags: latched, timeout, deadman, driver fault, UART OK (bits 0–4). These commands are not motor speed feedback.
 
 | Full status field | Type |
 |---|---|
@@ -71,6 +71,6 @@ Command flags: bit 0 = motor enable, bit 1 = reset. Type 02 remains available. M
 | SOC = 255 | Unknown. |
 | Sabertooth valid bits 0–4 | Match the five Sabertooth values in order. |
 | Safety bits 0–6 | Obstacle, invalid sensor, stop input, timeout, invalid mode, latched stop, motor inhibited. |
-| Fault bits 0–2 | Motor UART error, Sabertooth fault input, ultrasonic initialization or runtime I2C failure. |
+| Fault bits 0–2 | Motor UART error, Sabertooth fault input, ultrasonic initialization or runtime GPIO/I2C failure. |
 
 The Pi/ROS parser must support type 04 before the app can use the new readings.

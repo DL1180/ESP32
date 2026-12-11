@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 // I²C Addresses
-#define I2C_ADDR_SOC_MON      0x4B   // Battery SoC monitor //netlist
+#define I2C_ADDR_SOC_MON      0x4B   // ADS1115 battery voltage ADC
 #define I2C_ADDR_MCP23008     0x20   // I²C expander
 
 // Bus configuration
