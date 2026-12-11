@@ -116,7 +116,8 @@ void app_main(void)
             }
             next_motor = now + 20000;
         }
-        io_sabertooth_poll();
+        // Do not send diagnostic queries after a motor UART failure.
+        if (motor_ok) io_sabertooth_poll();
 
         // Decode charger pins every loop; advance ADC conversion when enabled.
         io_battery_update(inputs.raw_bits, READ_BATTERY_ADC);
@@ -124,7 +125,8 @@ void app_main(void)
         if (now >= next_status) {
             if (battery_led_ok) (void)io_battery_update_leds();
             battery_status_t battery = io_battery_get();
-            sabertooth_readings_t saber = io_sabertooth_get();
+            sabertooth_readings_t saber = motor_ok ? io_sabertooth_get() :
+                (sabertooth_readings_t){0};
             full_status_t status = {0};
             status.mode = (uint8_t)mode;
             status.input_bits = inputs.raw_bits;

@@ -120,11 +120,11 @@ The Sabertooth 2x32 controls both motors using packet serial communication.
 |---|---|
 | UART | UART1, 9600 baud, 8N1 |
 | TX | GPIO43 to S1 |
-| RX | GPIO44 from S2 (disabled for now) |
+| RX | GPIO44 from S2 |
 | Address | 128 |
 | Motor command range | -127 to 127 |
 
-Connect common ground and verify the S2 voltage conversion to 3.3 V before enabling RX.
+TX and RX are configured by default. Before connecting, verify common ground, S2 serial output voltage and the Mainboard RX wiring. Confirm the driver is in the correct serial mode with the required command sets enabled.
 
 ### Motor commands
 
@@ -162,9 +162,9 @@ Set the measured wheel spacing, motor mapping, forward signs, speed at the power
 
 The velocity limits bound requests, not actual speed. Motor output remains disabled. Do not enable until the independent E-stop, brake circuit, driver timeout, switch wiring and sensor coverage have been verified. No passenger during bench testing.
 
-### Sabertooth readback
+## sabertooth_feedback.c
 
-`io_sabertooth_poll()` requests one measurement at a time and checks the response without waiting for a reply inside the loop. `io_sabertooth_get()` returns the saved readings; values at least 2 seconds old are invalid.
+`io_sabertooth_poll()` requests one measurement at a time and reads replies without waiting for a complete response. The reply timeout is 100 ms, with another 100 ms between queries. UART writes still take time. `io_sabertooth_get()` returns the saved readings; missing, failed or at least 2-second-old values are marked invalid. Main stops sending diagnostic queries after a motor UART failure.
 
 | Query | Measurement |
 |---|---|
@@ -174,7 +174,7 @@ The velocity limits bound requests, not actual speed. Motor output remains disab
 | M1: gett | Driver temperature for M1 (°C) |
 | M2: gett | Driver temperature for M2 (°C) |
 
-Motor current is not battery current, and driver temperature is not motor temperature. Readback is disabled until the wiring, serial mode and response format are verified against DEScribe. The current parser expects plain-text replies without an extra checksum.
+Motor current is not battery current, and driver temperature is not motor temperature. Feedback is enabled by default; the parser expects documented plain-text replies without an extra checksum. These values are monitoring data, not wheel speed feedback or automatic current/temperature protection. The combined legacy motor commands and plain-text queries, driver timeout and brake behavior must be verified on the bench before enabling nonzero motor output.
 
 [Sabertooth 2x32 manual](https://www.dimensionengineering.com/datasheets/Sabertooth2x32.pdf)
 

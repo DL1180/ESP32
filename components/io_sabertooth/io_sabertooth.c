@@ -1,17 +1,10 @@
 #include "io_sabertooth.h"
 
 #include <stddef.h>
-#include <stdlib.h>
-#include <string.h>
-#include <stdbool.h>
-#include "esp_timer.h"
-#include "driver/uart.h"
+#include "sabertooth_internal.h"
 
-#define SABERTOOTH_UART       UART_NUM_1
 #define SABERTOOTH_TX_GPIO    43
 #define SABERTOOTH_RX_GPIO    44
-// Enable after checking S2 wiring and safe RX voltage.
-#define SABERTOOTH_READBACK   0
 #define SABERTOOTH_BAUD       9600
 #define SABERTOOTH_ADDRESS    128
 
@@ -56,7 +49,7 @@ esp_err_t io_sabertooth_init(void)
     err = uart_set_pin(
         SABERTOOTH_UART,
         SABERTOOTH_TX_GPIO,
-        SABERTOOTH_READBACK ? SABERTOOTH_RX_GPIO : UART_PIN_NO_CHANGE,
+        SABERTOOTH_RX_GPIO,
         UART_PIN_NO_CHANGE,
         UART_PIN_NO_CHANGE
     );
@@ -70,6 +63,7 @@ esp_err_t io_sabertooth_init(void)
         return err;
     }
 
+    sabertooth_feedback_reset();
     err = io_sabertooth_stop();
     if (err != ESP_OK) {
         uart_driver_delete(SABERTOOTH_UART);
@@ -102,93 +96,4 @@ esp_err_t io_sabertooth_set_motors(int16_t motor1, int16_t motor2)
 esp_err_t io_sabertooth_stop(void)
 {
     return io_sabertooth_set_motors(0, 0);
-}
-
-// Ask for one measurement at a time. Do not wait for a reply.
-static const char *queries[] = {
-    "M1: getb\r\n", "M1: getc\r\n", "M2: getc\r\n",
-    "M1: gett\r\n", "M2: gett\r\n"
-};
-static const char *prefixes[] = {"M1:B", "M1:C", "M2:C", "M1:T", "M2:T"};
-static sabertooth_readings_t readings;
-static int64_t measured_us[5], next_query_us, deadline_us;
-static unsigned query_index;
-static bool waiting, overflow;
-static char line[48];
-static size_t used;
-
-static bool parse_reply(void)
-{
-    char compact[48];
-    size_t n = 0;
-    for (size_t i = 0; i < used; i++) {
-        if (line[i] != ' ' && line[i] != '\r') compact[n++] = line[i];
-    }
-    compact[n] = '\0';
-    if (overflow || strncmp(compact, prefixes[query_index], 4) != 0)
-        return false;
-    char *end;
-    long value = strtol(compact + 4, &end, 10);
-    if (end == compact + 4 || *end || value < -32768 || value > 32767)
-        return false;
-    if (query_index == 0 && (value < 0 || value > 336)) return false;
-    readings.value[query_index] = (int16_t)value;
-    readings.valid_mask |= (uint8_t)(1U << query_index);
-    measured_us[query_index] = esp_timer_get_time();
-    return true;
-}
-
-static void finish_query(int64_t now)
-{
-    waiting = false;
-    query_index = (query_index + 1) % 5;
-    next_query_us = now + 100000;
-    used = 0;
-    overflow = false;
-}
-
-void io_sabertooth_poll(void)
-{
-    if (!SABERTOOTH_READBACK || !uart_is_driver_installed(SABERTOOTH_UART))
-        return;
-    int64_t now = esp_timer_get_time();
-    if (waiting && now >= deadline_us) {
-        readings.valid_mask &= (uint8_t)~(1U << query_index);
-        finish_query(now);
-    }
-    uint8_t buf[64];
-    int count = uart_read_bytes(SABERTOOTH_UART, buf, sizeof(buf), 0);
-    for (int i = 0; i < count && waiting; i++) {
-        if (buf[i] == '\n') {
-            if (parse_reply()) finish_query(now);
-            used = 0;
-            overflow = false;
-        } else if (used < sizeof(line) - 1) {
-            line[used++] = (char)buf[i];
-        } else {
-            overflow = true;
-        }
-    }
-    if (!waiting && now >= next_query_us) {
-        uart_flush_input(SABERTOOTH_UART);
-        const char *q = queries[query_index];
-        if (uart_write_bytes(SABERTOOTH_UART, q, strlen(q)) == (int)strlen(q)) {
-            waiting = true;
-            deadline_us = esp_timer_get_time() + 100000;
-        } else {
-            readings.valid_mask &= (uint8_t)~(1U << query_index);
-            finish_query(now);
-        }
-    }
-}
-
-sabertooth_readings_t io_sabertooth_get(void)
-{
-    sabertooth_readings_t result = readings;
-    int64_t now = esp_timer_get_time();
-    for (int i = 0; i < 5; i++) {
-        if (now - measured_us[i] >= 2000000)
-            result.valid_mask &= (uint8_t)~(1U << i);
-    }
-    return result;
 }
