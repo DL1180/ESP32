@@ -152,7 +152,17 @@ Calculates the left and right wheel speeds from the requested linear and angular
 
 Angular velocity is converted from milliradians/s to radians/s. Each wheel speed is converted to a Sabertooth power command using its measured speed at the configured power limit. Both commands are scaled together if either exceeds the limit. This is an open-loop estimate, not encoder feedback.
 
-Set the measured wheel spacing, motor mapping, forward signs, speed at the power limit and joystick speed/turn rate in `src/drive_config.h`. The power limit starts at 15 (from the original bench code); it is not a validated safe speed. The remaining calibration values start unset and output is disabled. Do not enable until the independent E-stop, brake circuit, driver timeout, switch wiring and sensor coverage have been verified. No passenger during bench testing.
+Set the measured wheel spacing, motor mapping, forward signs, speed at the power limit and joystick speed/turn rate in `src/drive_config.h`. The power limit starts at 15 (from the original bench code); it is not a validated safe speed. The motors are two 24 V, 300 W, 100 RPM worm gearmotors. With assumed direct drive to 24-inch wheels, the ideal speed at command 15 is about 377 mm/s; this is not measured calibration.
+
+| Parameter | Initial value |
+|---|---|
+| Wheel spacing | 550 mm (estimate) |
+| Joystick linear / angular request | 100 mm/s / 200 mrad/s |
+| Maximum linear / angular request | 200 mm/s / 400 mrad/s |
+| Motor 1 | Left (proposed wiring) |
+| Speed at power limit and forward signs | Unset; measure and verify |
+
+The velocity limits bound requests, not actual speed. Motor output remains disabled. Do not enable until the independent E-stop, brake circuit, driver timeout, switch wiring and sensor coverage have been verified. No passenger during bench testing.
 
 ### Sabertooth readback
 

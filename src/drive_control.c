@@ -10,7 +10,11 @@ bool drive_control_ready(void)
         (MOTOR1_FORWARD_SIGN == 1 || MOTOR1_FORWARD_SIGN == -1) &&
         (MOTOR2_FORWARD_SIGN == 1 || MOTOR2_FORWARD_SIGN == -1) &&
         JOYSTICK_SPEED_MMPS > 0 && JOYSTICK_SPEED_MMPS <= 32767 &&
-        JOYSTICK_TURN_MRADPS > 0 && JOYSTICK_TURN_MRADPS <= 32767;
+        JOYSTICK_TURN_MRADPS > 0 && JOYSTICK_TURN_MRADPS <= 32767 &&
+        MAX_LINEAR_MMPS > 0 && MAX_LINEAR_MMPS <= 32767 &&
+        MAX_ANGULAR_MRADPS > 0 && MAX_ANGULAR_MRADPS <= 32767 &&
+        JOYSTICK_SPEED_MMPS <= MAX_LINEAR_MMPS &&
+        JOYSTICK_TURN_MRADPS <= MAX_ANGULAR_MRADPS;
 }
 
 static float magnitude(float x)
@@ -31,6 +35,12 @@ void drive_calculate(int16_t linear_mmps, int16_t angular_mradps,
     *motor1 = 0;
     *motor2 = 0;
     if (!drive_control_ready()) return;
+
+    // Bound the requested body velocities in every mode.
+    if (linear_mmps > MAX_LINEAR_MMPS) linear_mmps = MAX_LINEAR_MMPS;
+    if (linear_mmps < -MAX_LINEAR_MMPS) linear_mmps = -MAX_LINEAR_MMPS;
+    if (angular_mradps > MAX_ANGULAR_MRADPS) angular_mradps = MAX_ANGULAR_MRADPS;
+    if (angular_mradps < -MAX_ANGULAR_MRADPS) angular_mradps = -MAX_ANGULAR_MRADPS;
 
     // Positive angular velocity turns left. Convert milliradians/s to radians/s.
     float turn = (float)angular_mradps * WHEEL_SPACING_MM / 2000.0f;
