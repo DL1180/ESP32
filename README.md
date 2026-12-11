@@ -97,6 +97,8 @@ Uses two 74HC165 shift registers to read 16 digital inputs using only three ESP3
 
 Calls `io_shiftreg_read()` once per loop and separates the joystick, deadman and Sabertooth fault inputs. The joystick bits are decoded into forward/reverse and left/right requests. The PCB inverter means a grounded direction contact should read HIGH; verify this on the assembled board. Opposite directions trigger a stop. LOW deadman and LOW Sabertooth fault are treated as stop signals; verify the actual hardware polarity.
 
+The user presses the deadman to stop. LOW on bit 11 is treated as STOP and releasing it does not clear the stop latch. The deadman is read in io_inputs.c; no separate deadman module is needed. Verify the switch polarity, external bias and disconnected state. The hardware E-stop must work independently of the ESP32.
+
 ## io_modeswitch.c
 
 Reads bits 8–10 from the shift registers to determine the selected mode. Exactly one mode contact should be LOW.
@@ -109,10 +111,6 @@ Reads bits 8–10 from the shift registers to determine the selected mode. Exact
 | 3 | Invalid |
 
 Manual and assisted use the joystick; autonomous uses Pi velocity commands. For now all modes require a fresh Pi enable command and use the same conservative obstacle checks. Assisted mode has no additional steering assistance yet.
-
-## io_deadman.c
-
-Reads the deadman switch through the shift register. Main uses `io_inputs.c` instead so it does not read the shift registers twice. The user presses the deadman to stop. LOW is treated as STOP and releasing it does not clear the stop latch. Verify the switch polarity and external bias, including the disconnected state. The hardware E-stop must work independently of the ESP32.
 
 ## io_sabertooth.c
 
