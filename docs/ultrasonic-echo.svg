@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="340" viewBox="0 0 920 340" role="img" aria-labelledby="title desc">
+<title id="title">Trigger and echo timing for one ultrasonic sensor</title>
+<desc id="desc">The ESP32 selects a mux channel, sends a trigger pulse of at least 10 microseconds, captures the rising and falling echo edges, and waits at least 65 milliseconds after the trigger ends before triggering another sensor. Diagram not to scale.</desc>
+<rect width="920" height="340" rx="12" fill="#ffffff"/>
+<g font-family="Arial, sans-serif" fill="#172b43">
+<text x="28" y="34" font-size="22" font-weight="bold">How one distance is measured</text>
+<text x="28" y="58" font-size="13" fill="#526578">Example of a successful echo. Timing is not to scale.</text>
+<text x="28" y="112" font-size="15" font-weight="bold">TRIG</text>
+<text x="28" y="203" font-size="15" font-weight="bold">ECHO</text>
+<path d="M145 125 H210 V91 H300 V125 H875" fill="none" stroke="#28678f" stroke-width="3" stroke-linejoin="round"/>
+<path d="M210 80 V71 H300 V80" fill="none" stroke="#28678f" stroke-width="1.5"/>
+<text x="255" y="66" text-anchor="middle" font-size="13" fill="#28678f">≥ 10 µs HIGH</text>
+<path d="M145 215 H370 V179 H555 V215 H875" fill="none" stroke="#15765d" stroke-width="3" stroke-linejoin="round"/>
+<path d="M370 171 V158 H555 V171" fill="none" stroke="#15765d" stroke-width="1.5"/>
+<text x="462.5" y="151" text-anchor="middle" font-size="14" font-weight="bold" fill="#15765d">Echo pulse width</text>
+<circle cx="370" cy="179" r="4" fill="#15765d"/><circle cx="555" cy="179" r="4" fill="#15765d"/>
+<text x="370" y="237" text-anchor="middle" font-size="12">Rising edge</text><text x="555" y="237" text-anchor="middle" font-size="12">Falling edge</text>
+<path d="M300 125 V278 M870 125 V278" stroke="#8a9aab" stroke-dasharray="4 4"/>
+<path d="M300 264 V275 H870 V264" fill="none" stroke="#9b5c16" stroke-width="1.5"/>
+<text x="585" y="298" text-anchor="middle" font-size="14" font-weight="bold" fill="#9b5c16">Wait at least 65 ms after TRIG goes LOW</text>
+<text x="870" y="320" text-anchor="end" font-size="13">Next sensor can fire</text>
+<text x="145" y="320" font-size="13" fill="#526578">Select mux before TRIG.</text>
+<text x="590" y="181" font-size="12" fill="#526578">Timeout: 30 ms from</text><text x="590" y="197" font-size="12" fill="#526578">trigger attempt start</text>
+</g></svg>

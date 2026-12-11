@@ -1,129 +1,311 @@
 # ESP32 Wheelchair
 
-The ESP32 reads the eight ultrasonic sensors, switches and battery information, talks to the Sabertooth, and sends data to the Raspberry Pi.
+The ESP32 reads the wheelchair sensors and switches, communicates with the Sabertooth, and sends status to the Raspberry Pi.
 
-**Stationary testing: Motor commands are always zero. Keep the hardware E-stop active and motor motion physically inhibited. 
+**Current build: stationary testing only.** Motor commands are always zero. Keep the hardware E-stop active and motion physically inhibited.
 
-## Connections
+## 1. Connections
 
 | Function | ESP32 GPIO |
 |---|---|
-| Shift register data, clock, load | 1, 2, 3 |
+| Shift register data / clock / load | 1 / 2 / 3 |
 | Ultrasonic ECHO | 4 |
-| I2C SDA, SCL | 5, 6 |
-| Mux S0, S1, S2 | 7, 8, 9 |
-| Charger enable (depends on PCB revision) | 10 |
-| Sabertooth TX, RX | 43, 44 |
-| Pi backup UART TX, RX | 40, 39 |
+| I2C SDA / SCL | 5 / 6 |
+| Mux S0 / S1 / S2 | 7 / 8 / 9 |
+| Charger enable (PCB revision dependent) | 10 |
+| Sabertooth TX / RX | 43 / 44 |
+| Pi backup UART TX / RX | 40 / 39 |
 | Battery LEDs | 38 |
 
-The ESP32 mounts on the mainboard. Each sensor connects through its own US board. Match the signals, not the pin numbers:
+Each ultrasonic sensor connects through its own US board. Match signals, not connector pin numbers.
 
-| Mainboard pin | US board pin | Signal |
+| Signal | Mainboard pin | US board pin |
+|---|---:|---:|
+| GND | 1 | 5 |
+| 3.3 V | 2 | 4 |
+| TRIG | 3 | 2 |
+| ECHO | 4 | 3 |
+| 5 V | 5 | 1 |
+
+Before testing: check the PCB revision, cables, supply voltages and ECHO level conversion. The 74HC151 enable pin (7) must be LOW; use its non-inverted output.
+
+## 2. main.c — how the code runs
+
+```mermaid
+flowchart TD
+    A[Start ESP32 and initialize modules] --> B[Read Pi commands and switches]
+    B --> C[Send zero motor commands when due]
+    C --> D[Update Sabertooth and ultrasonic readings]
+    D --> E[Check safety and reset request]
+    E --> F[Update battery if enabled and due]
+    F --> G[Send status if 100 ms has passed]
+    G --> H[Task delay]
+    H --> B
+```
+
+| Code / setting | What it does |
+|---|---|
+| `app_main()` | Initializes the modules and runs the main loop. |
+| `comms_poll()` | Receives Pi commands and continues pending transmissions. |
+| `io_inputs_read()` | Reads the switches and fault inputs once per loop. |
+| `io_ultrasonic_update()` | Advances the current sensor measurement. |
+| `safety_check()` | Checks the latest readings and stop conditions. |
+| `comms_send_full_status()` | Sends all eight readings and other status data. |
+| `PI_LINK` | USB by default; change to `COMMS_LINK_UART` for backup UART. |
+
+| Timing | Setting |
+|---|---:|
+| Requested task delay | 5 ms (rounded to at least one FreeRTOS tick) |
+| Zero motor command interval | 20 ms |
+| Pi status interval | 100 ms |
+| Pi command timeout | 250 ms |
+| Battery update interval, if enabled | 1 s |
+
+These are software settings, not guaranteed real-time deadlines. I2C, UART and task scheduling can add delay.
+
+## 3. io_ultrasonic.c — eight sensors
+
+### Hardware
+
+```mermaid
+flowchart LR
+    ESP[ESP32] -->|I2C| MCP[MCP23008]
+    MCP -->|8 TRIG lines| US[8 HC-SR04 sensors]
+    US -->|8 ECHO lines| MUX[74HC151 multiplexer]
+    ESP -->|S0 S1 S2| MUX
+    MUX -->|Selected ECHO| ESP
+```
+
+| Component | Purpose |
+|---|---|
+| HC-SR04 × 8 | Sends ultrasound and returns an ECHO pulse. |
+| MCP23008 | Gives the ESP32 eight TRIG outputs through I2C. |
+| 74HC151 | Selects one of eight ECHO signals for GPIO4. |
+| US board | Connects each sensor and provides ECHO level conversion; verify electrically. |
+
+| Sensor | MCP23008 output | Mux channel | S2 S1 S0 |
+|---|---|---:|---|
+| US1 | GP7 | 3 | 011 |
+| US2 | GP6 | 2 | 010 |
+| US3 | GP5 | 1 | 001 |
+| US4 | GP4 | 0 | 000 |
+| US5 | GP3 | 7 | 111 |
+| US6 | GP2 | 6 | 110 |
+| US7 | GP1 | 5 | 101 |
+| US8 | GP0 | 4 | 100 |
+
+### Sensor timing
+
+![Eight ultrasonic sensors firing sequentially, with separate Pi status timing](docs/ultrasonic-scan.svg)
+
+| Timing | Value | Purpose |
+|---|---:|---|
+| Sound frequency | 40 kHz | Fixed by each HC-SR04. |
+| TRIG HIGH | At least 10 µs | Starts a measurement; I2C makes the actual pulse longer. |
+| Echo timeout | 30 ms | Maximum time from trigger attempt start to a completed echo. |
+| Wait after TRIG LOW | At least 65 ms | Reduces interference before the next sensor fires. |
+| Full scan | At least 520 ms | 8 × 65 ms, plus overhead. |
+| New readings per sensor | At most ~1.9 Hz | 1 / 0.520 s. |
+| Pi status rate | About 10 Hz | Sends the latest saved readings, even if some have not changed. |
+
+**Crosstalk:** If two sensors transmit together, one may detect the other sensor's sound. The code separates the measurements in time instead of changing the 40 kHz sound frequency. The multiplexer selects the electrical ECHO signal; it does not prevent acoustic interference. Test the timing with all eight sensors installed.
+
+### Measuring distance
+
+![TRIG and ECHO pulse timing](docs/ultrasonic-echo.svg)
+
+| Step | What the code does |
+|---|---|
+| 1. Select | `mux_channel[]` selects the ECHO input using S0, S1 and S2. |
+| 2. Trigger | MCP23008 sets only the selected sensor's TRIG HIGH, then LOW. |
+| 3. Capture | `echo_isr()` records the rising and falling ECHO edges. |
+| 4. Calculate | Subtracts the two timestamps to find the pulse width. |
+| 5. Save | Stores the distance, timestamp and validity in `readings[]`. |
+| 6. Repeat | Waits for the next trigger time, then advances to the next sensor. |
+
+```c
+int64_t width_us = fall_us - rise_us;
+float distance_m = width_us * 0.0001715f;
+```
+
+Sound travels at approximately 343 m/s. Divide by two because it travels to the object and back. Example: a 5,830 µs pulse is about 1 m.
+
+### Functions and invalid readings
+
+| Function | Purpose |
+|---|---|
+| `io_ultrasonic_init()` | Sets up the expander, mux GPIOs and ECHO interrupt. |
+| `io_ultrasonic_update()` | Selects, triggers and processes one sensor at a time without busy-waiting for the echo. |
+| `echo_isr()` | Records edge times even between main-loop calls. |
+| `io_ultrasonic_get()` | Returns the latest saved distance, validity and timestamp. |
+
+| Situation | Result |
+|---|---|
+| Valid echo between 0.02 and 4 m | Save the new reading. |
+| New measurement in progress | Keep the previous reading if still valid and fresh. |
+| No completed echo by 30 ms, stuck HIGH or out of range | Mark the reading invalid. |
+| Reading is 1 s old or more | Mark it invalid. |
+| I2C trigger write fails | Stop triggering; invalidate all eight readings. |
+
+No echo is not proof that the path is clear. All eight sensors use the same rules. Sensor locations are needed later for ROS transforms and direction-specific avoidance.
+
+## 4. I2C and input modules
+
+| File | Components | How the code works |
 |---|---|---|
-| 1 | 5 | GND |
-| 2 | 4 | 3.3 V |
-| 3 | 2 | TRIG |
-| 4 | 3 | ECHO |
-| 5 | 1 | 5 V |
+| `io_i2c.c` | MCP23008, ADS1115 | Initializes the bus and reads/writes chip registers. |
+| `io_shiftreg.c` | Two 74HC165s | Loads 16 parallel inputs and clocks them into the ESP32 using three pins. |
+| `io_inputs.c` | Shift registers, switches, ERR | Reads the chain once and separates deadman, fault and joystick signals. |
+| `io_modeswitch.c` | Mode switch | Checks that exactly one active-low mode contact is selected. |
+| `io_deadman.c` | Deadman switch | Original helper; main uses `io_inputs.c` instead to avoid reading twice. |
 
-Check the actual PCB revision, cable continuity, supply voltages and ECHO level conversion. The 74HC151 enable pin (7) must be LOW. Use its non-inverted output.
+| I2C setting | Value |
+|---|---|
+| SDA / SCL | GPIO5 / GPIO6 |
+| Bus speed | 400 kHz |
+| MCP23008 address | 0x20 |
+| ADS1115 address | 0x4B |
+| Transaction timeout | ~10 ms, at least one tick |
 
-## What each file does
+Use external pull-ups to 3.3 V. Fix the bus and restart if ultrasonic triggering stops after an I2C error.
 
-### main.c
-Starts the modules, reads the sensors and inputs, checks for stop conditions and sends status to the Pi about every 100 ms (10 Hz). USB is the default. Change PI_LINK to COMMS_LINK_UART for the backup connection. The loop requests a 5 ms delay, rounded to at least one FreeRTOS tick. Actual timing depends on I2C and UART work. This is not a guaranteed safety deadline.
+| Mode value | Meaning |
+|---:|---|
+| 0 | Manual |
+| 1 | Assisted |
+| 2 | Autonomous |
+| 3 | Invalid |
 
-### io_ultrasonic.c
-Reads all eight HC-SR04 sensors. The MCP23008 gives us eight TRIG outputs using I2C. The 74HC151 multiplexer lets us read eight ECHO signals using one ESP32 input and three select pins.
+The current code reports the mode; it does not implement manual or assisted driving. LOW deadman and LOW Sabertooth fault are interpreted as stop signals. Verify the actual switch polarity. The hardware E-stop must work independently.
 
-| Sensor | MCP23008 | Mux channel |
-|---|---|---|
-| US1 | GP7 | 3 |
-| US2 | GP6 | 2 |
-| US3 | GP5 | 1 |
-| US4 | GP4 | 0 |
-| US5 | GP3 | 7 |
-| US6 | GP2 | 6 |
-| US7 | GP1 | 5 |
-| US8 | GP0 | 4 |
+## 5. io_sabertooth.c — motor driver
 
-**Why not change the frequency?** Each HC-SR04 produces its own 40 kHz sound. We control when it fires, not the sound frequency. If two fire together, one can hear the other's echo (crosstalk). We trigger one at a time and leave at least 65 ms after each trigger ends before the next one. The mux only selects the electrical ECHO signal; it does not block sound.
+```mermaid
+flowchart LR
+    ESP[ESP32 UART1] -->|TX GPIO43 to S1| SB[Sabertooth 2x32]
+    SB -.->|S2 to RX GPIO44 - readback disabled| ESP
+    SB --> M1[Motor 1]
+    SB --> M2[Motor 2]
+    SB -->|ERR| SR[Shift register]
+```
 
-A full scan takes at least 520 ms, or about 1.9 new readings per second per sensor at best. The 10 Hz status update can repeat readings. Test crosstalk in the actual hallway.
+| Setting | Value |
+|---|---|
+| UART | UART1, 9600 baud, 8N1 |
+| Legacy packet address | 128 |
+| Output range | -127 to +127 |
+| Readback | OFF by default |
 
-Distance (m) = echo time (microseconds) x 0.0001715. An interrupt records the echo edges. The timeout is 30 ms and the accepted range is 0.02–4 m. Keep the previous reading during the next measurement. Failed or 1-second-old readings are invalid. No echo does not mean the path is clear.
+Connect common ground. Verify S2 voltage conversion to 3.3 V and match serial settings in DEScribe.
 
-All eight sensors use the same timing and safety rules. Their physical locations are needed for ROS transforms and direction-specific avoidance later, not for measuring distance.
+### Sending motor commands
 
-### io_i2c.c
-SDA and SCL let the ESP32 talk to several chips using two wires. MCP23008 address: 0x20. ADS1115 address: 0x4B. Bus speed: 400 kHz. Use external pull-ups to 3.3 V. Transactions time out after about 10 ms (at least one tick). If an ultrasonic I2C write fails, the module stops triggering and marks all readings invalid. Fix the bus and restart.
+| Byte | Purpose |
+|---:|---|
+| 1 | Address (128) |
+| 2 | Command (0/1 for M1 forward/reverse, 4/5 for M2) |
+| 3 | Power level (0–127) |
+| 4 | Checksum: sum of first three bytes AND 0x7F |
 
-### io_shiftreg.c
-Two 74HC165 shift registers turn 16 input signals into serial data using three ESP32 pins. These inputs include the mode switch, joystick, deadman, charger and Sabertooth fault.
+| Function | What it does |
+|---|---|
+| `io_sabertooth_init()` | Sets up UART and sends zero to both motors. |
+| `make_motor_packet()` | Builds the four-byte command. |
+| `io_sabertooth_set_motors()` | Sends one packet per motor; an invalid output request sends zero. |
+| `io_sabertooth_stop()` | Requests zero motor output. |
 
-### io_inputs.c
-Reads the shift registers once and separates the useful inputs. LOW deadman and LOW Sabertooth fault are treated as stop signals. Check the actual switch polarity before motion.
+A successful UART write does not prove that the motors stopped. Verify the driver's independent timeout and braking hardware before motion.
 
-### io_modeswitch.c
-Decodes manual (0), assisted (1), autonomous (2), or invalid (3). Exactly one active-low mode contact should be selected. This version reports the mode; manual and assisted driving are not implemented.
+### Reading information from the driver
 
-### io_deadman.c
-Original helper reads the deadman switch. The main loop uses io_inputs.c instead, so it does not read the shift registers twice. The Pi timeout is handled by comms.c. The hardware E-stop must work independently.
-
-### io_sabertooth.c
-The Sabertooth 2x32 controls both motors. UART1 uses 9600 baud, 8N1, address 128. ESP32 TX (GPIO43) goes to S1. S2 goes to RX (GPIO44) through verified 3.3 V level conversion. Connect the grounds. Match the baud rate and serial settings in DEScribe.
-
-Motor commands still use the original four-byte packet: address, command, power (0–127), checksum. Commands 0/1 are M1 forward/reverse; 4/5 are M2 forward/reverse. A bad output request sends zero instead of keeping the old command. A successful UART write does not prove that the motor stopped.
-
-The new readback code uses the 2x32's plain-text queries. It sends one request, checks the reply, then moves to the next request. It does not wait for a reply inside the control loop.
-
-| Request | Example reply | Meaning |
+| Request | Example reply | Interpreted value |
 |---|---|---|
 | M1: getb | M1:B273 | 27.3 V |
 | M1: getc | M1:C-14 | -1.4 A |
 | M2: getc | M2:C-10 | -1.0 A |
-| M1: gett | M1:T27 | 27 C |
-| M2: gett | M2:T28 | 28 C |
+| M1: gett | M1:T27 | 27 °C |
+| M2: gett | M2:T28 | 28 °C |
 
-These are examples, not live data. Negative current can indicate regeneration. Motor current is not battery current or charge percentage. The temperatures are for the driver output transistors, not the motors themselves. Replies expire after 2 seconds.
+These are examples, not live data. Temperature refers to the driver output transistors, not the motors. Negative current can indicate regeneration; motor current is not battery current or SOC.
 
-Readback is OFF initially. Set SABERTOOTH_READBACK to 1 after checking S2 wiring, voltage conversion and plain-text support in DEScribe. Queries use CR/LF and expect replies without an extra checksum. Compare the readings with DEScribe while motion is independently inhibited. Configure and test the driver's independent timeout and braking before movement.
+| Code | What it does |
+|---|---|
+| `io_sabertooth_poll()` | Sends one query at a time and checks for replies without waiting for them. |
+| `parse_reply()` | Checks the reply prefix and numeric value. |
+| `finish_query()` | Advances to the next request after a reply or timeout. |
+| `io_sabertooth_get()` | Returns saved values and marks readings 2 s old or more invalid. |
 
-[Sabertooth 2x32 manual](https://www.dimensionengineering.com/datasheets/Sabertooth2x32.pdf), sections on serial mode and extended get commands.
+Enable `SABERTOOTH_READBACK` only after checking S2 wiring, voltage conversion and plain-text support. The code uses CR/LF and expects replies without an extra checksum. Compare results with DEScribe while motion is independently inhibited.
 
-### io_battery.c
-The ADS1115 reads the drive and logic battery voltages through voltage dividers. The MCP73871 charger gives PG, STAT1 and STAT2 signals. Battery percentage stays unknown (255) until a real SOC method is available.
+[Sabertooth 2x32 manual](https://www.dimensionengineering.com/datasheets/Sabertooth2x32.pdf)
 
-READ_BATTERY_ADC is OFF initially. Check the ADC supply and dividers first: 100k/13k gives about 3.36 V at 29.2 V, and 100k/330k gives about 3.22 V at 4.2 V. Verify the actual input limits, resistor tolerances and charger status logic. ADC conversions add delay. Sabertooth voltage is a separate reading.
+## 6. Battery and output modules
 
-### battery_led.c
-Controls two WS2812 LEDs on GPIO38. Colors indicate normal, low, charging or fault. Not enabled in main.c until the LED wiring and battery limits are checked.
+| File | Component | How the code works |
+|---|---|---|
+| `io_battery.c` | ADS1115 | Selects AIN0 and AIN1, reads ADC codes and converts them to battery voltages. |
+| `io_battery.c` | MCP73871 | Decodes PG, STAT1 and STAT2 from the shift-register snapshot. |
+| `battery_led.c` | Two WS2812 LEDs | Sets the drive and logic battery LED colors. |
+| `io_outputs.c` | GPIO10 | Controls charger supply enable on one PCB revision; not a brake output. |
 
-### io_outputs.c
-Controls GPIO10, used for charger power enable on one PCB revision. Not enabled until the assembled revision is confirmed. Not a brake output.
+| ADC input | Battery | Divider (top / bottom) | Example ADC voltage |
+|---|---|---|---|
+| AIN0 | Logic | 100k / 330k | 3.22 V at 4.2 V |
+| AIN1 | Drive | 100k / 13k | 3.36 V at 29.2 V |
 
-### safety.c
-Checks all eight sensors, stop inputs, Pi timeout and mode. Any invalid sensor blocks clearance. Test thresholds: stop at 2.0 m or closer; clear only when all eight are at least 2.2 m. These are not validated stopping distances. A stop stays latched until the Pi sends a new reset edge with zero speed, motor enable off, matching mode and no active faults. Even after reset, this test build cannot command movement.
+`READ_BATTERY_ADC` is OFF initially. Verify ADC supply, input limits, resistor tolerances and charger status logic before enabling it. ADC conversions add delay. Battery SOC stays 255 (unknown) until a real SOC method is available.
 
-### comms.c
-Receives Pi commands and sends status. Checks start byte, type, length, version and XOR checksum. Reports a timeout after 250 ms without a valid command. Old command and status functions are preserved. The new main sends full status type 04 with all eight sensors. Update the Pi/ROS parser before using this data in the app.
+| LED state | Color |
+|---|---|
+| Normal | Green |
+| Low | Amber |
+| Charging | Blue |
+| Fault | Red |
+| Off | Off |
 
-### comms_usb.c
-USB Serial/JTAG connection to the Pi, usually /dev/ttyACM0. Do not mix text logs with the binary packets.
+LEDs and charger enable are not activated by main until wiring, thresholds and PCB revision are confirmed.
 
-### comms_uart.c
-Backup Pi connection using UART2 at 115200 baud. GPIO40 TX to Pi RX, GPIO39 RX to Pi TX, common ground. Select one link at startup.
+## 7. safety.c — stop conditions
 
-## Pi data format
+| Condition | Software response |
+|---|---|
+| Any valid sensor ≤ 2.0 m | Obstacle flag. |
+| All eight valid and ≥ 2.2 m | Clear obstacle flag. |
+| Any invalid sensor | Block clearance. |
+| Deadman or Sabertooth fault | Stop input flag. |
+| No valid Pi command for 250 ms | Timeout flag. |
+| Invalid mode | Mode fault flag. |
 
-Frame: AA, type, payload length, payload, XOR of all preceding bytes including AA. Multi-byte values are little-endian.
+The distance thresholds are provisional test values, not validated stopping distances. The obstacle flag starts set. Between 2.0 and 2.2 m it keeps its previous state.
 
-Command type 01 (7 bytes): version, mode, flags (bit 0 enable, bit 1 reset), int16 linear mm/s, int16 angular millirad/s. Version 1.
+`main.c` latches a stop when any safety flag is set or motor UART fails. To clear the latch, the Pi must send a new reset edge with zero speed, motor enable OFF, matching mode and no active faults. Even after reset, this build sends only zero motor commands.
 
-Full status type 04 (55 bytes):
+## 8. ESP32–Pi communication
 
-| Field | Type |
+| File | How the code works |
+|---|---|
+| `comms.c` | Receives commands, checks the frame and checksum, tracks timeout and sends status. |
+| `comms_usb.c` | USB Serial/JTAG, normally /dev/ttyACM0. |
+| `comms_uart.c` | Backup UART2, 115200 baud, GPIO40 TX / GPIO39 RX. |
+
+Select one connection at startup. For UART, cross TX/RX and connect common ground. Do not mix text logs with the binary data.
+
+### Packet format
+
+```text
+AA | Type | Payload length | Payload | XOR checksum
+```
+
+Checksum includes AA and every preceding byte. Multi-byte fields are little-endian. Version 1.
+
+| Type | Direction | Payload |
+|---|---|---|
+| 01 | Pi → ESP32 | 7 bytes: version, mode, flags, int16 linear mm/s, int16 angular millirad/s. |
+| 04 | ESP32 → Pi | 55 bytes: full status below. |
+
+Command flags: bit 0 = motor enable, bit 1 = reset. Old type 02 and 03 functions remain available; the current main sends type 04.
+
+| Full status field | Type |
 |---|---|
 | Version, mode, safety flags, fault flags | 4 uint8 |
 | Raw input bits | uint16 |
@@ -131,11 +313,20 @@ Full status type 04 (55 bytes):
 | US1–US8 ages | 8 uint16 ms |
 | Drive and logic voltage | 2 uint16 mV |
 | Battery flags, drive SOC, Sabertooth valid mask | 3 uint8 |
-| Sabertooth voltage, M1/M2 current, M1/M2 temperature | 5 int16 (0.1 V, 0.1 A, 0.1 A, C, C) |
+| Sabertooth voltage, M1/M2 current, M1/M2 temperature | 5 int16 (0.1 V, 0.1 A, 0.1 A, °C, °C) |
 
-Distance and age 65535 = invalid. Divide valid distances by 1000 for meters. Battery flags bits 0–4: ADC valid, charger present, charging, complete, fault (charger flags unavailable with ADC disabled). SOC 255 = unknown. Sabertooth valid bits 0–4 match the five values. Safety bits 0–6: obstacle, invalid sensor, stop input, timeout, invalid mode, latched stop, motor inhibited. Fault bits 0–2: motor UART error, Sabertooth fault input, ultrasonic initialization failure.
+| Field | Meaning |
+|---|---|
+| Distance or age = 65535 | Invalid; divide valid distances by 1000 for meters. |
+| Battery flags bits 0–4 | ADC valid, charger present, charging, complete, fault. Charger flags unavailable with ADC disabled. |
+| SOC = 255 | Unknown. |
+| Sabertooth valid bits 0–4 | Match the five Sabertooth values in order. |
+| Safety bits 0–6 | Obstacle, invalid sensor, stop input, timeout, invalid mode, latched stop, motor inhibited. |
+| Fault bits 0–2 | Motor UART error, Sabertooth fault input, ultrasonic initialization failure. |
 
-## Test
+The Pi/ROS parser must support type 04 before the app can use the new readings.
+
+## 9. Build and test
 
 ```bash
 pio run
@@ -143,12 +334,14 @@ pio run -t upload
 python3 tools/read_status.py /dev/ttyACM0
 ```
 
-Install pyserial in a Python virtual environment if needed. Close other serial monitors first. The script is read-only, so the Pi timeout flag is expected.
+Install pyserial in a Python virtual environment if needed. Close other serial monitors. The script is read-only, so a Pi timeout flag is expected.
 
-1. Keep motion independently inhibited. Check power, mux enable, ECHO voltage and cables.
-2. Test one sensor, then add the other seven. Check that each reading matches its physical sensor.
-3. Check timing, crosstalk and invalid readings.
-4. Verify switch polarity, battery inputs and Sabertooth readback.
-5. Verify E-stop, brakes, driver timeout and wheel calibration before any motion testing.
+| Test | Check |
+|---|---|
+| Power and wiring | Keep motion inhibited; verify rails, mux enable, ECHO voltage and cables. |
+| Ultrasonics | Test one sensor, then all eight. Check mapping, timing, crosstalk and invalid readings. |
+| Inputs | Check mode, deadman and fault polarity. |
+| Battery and Sabertooth | Verify ADC limits, charger logic and readback against instruments/DEScribe. |
+| Before motion | Verify independent E-stop, brakes, driver timeout and wheel calibration. |
 
-The previous motor test is saved in reference/main_motor_test.c. Motion calibration, braking, manual/assisted driving, final obstacle rules and Pi/app changes are not part of this stationary test. Build and hardware tests are still pending.
+Previous motor test: `reference/main_motor_test.c`. Motion calibration, braking, manual/assisted driving, final obstacle rules and Pi/app changes are not part of this stationary build. Build and hardware tests are still pending.
