@@ -1,90 +1,151 @@
-# ESP32 Wheelchair
+# ESP32 Wheelchair Firmware
 
-The XIAO ESP32-S3 reads the sensors and switches, communicates with the Sabertooth 2x32 and sends data to the Raspberry Pi 5.
+The XIAO ESP32-S3 handles the wheelchair's low-level control. It reads the sensors and switches, checks safety, sends motor commands to the Sabertooth and reports system status to the Raspberry Pi 5.
 
-Motor calculations and command sending are implemented. Nonzero output is locked until the measured values in `components/drive_control/drive_config.h` are filled in and the hardware safety checks are complete.
+## Current limitations and improvements needed
 
-[Full pin connections, sensor mapping and serial packet format](docs/wiring-and-packets.md)
+The modules are implemented, but the firmware is not yet validated for passenger use. Nonzero motor output and battery ADC measurements are disabled by default.
 
-## main.c
-
-Initializes the modules, reads the Pi commands and switches, updates the ultrasonic readings, checks safety and sends status back to the Pi.
-
-The loop requests a 5 ms delay. Motor commands are sent when they change and refreshed about every 20 ms. Status is sent about every 100 ms (10 Hz). Actual timing depends on the I2C, UART and task delays.
-
-## io_ultrasonic.c and ultrasonic_echo.c
-
-`io_ultrasonic.c` selects each sensor and triggers it in sequence. `ultrasonic_echo.c` records the HIGH/LOW timing using a GPIO interrupt. The public functions and the safety-related timeouts are unchanged.
-
-
-| Component | Function |
+| Module | What is missing or needs improvement |
 |---|---|
-| 8 HC-SR04 sensors | Measure distance to nearby objects. |
-| MCP23008 | Provides eight TRIG outputs through I2C (address 0x20). |
-| 74HC151 | Selects one of the eight ECHO signals. |
-| Ultrasonic PCB | Connects the sensor and provides ECHO level conversion. |
+| `drive_control` | Measure wheel spacing, motor direction and wheel speed at a known power command. Motor control is open-loop; there is no encoder feedback or closed-loop speed control. |
+| `io_sabertooth` | Verify serial configuration, motor mapping, feedback, current limits and independent driver timeout in DEScribe. |
+| `io_outputs` | Confirm charger-enable wiring for the assembled PCB. Brake control and contactor control are not implemented. |
+| `io_battery` | Verify ADC input voltages and divider ratios. Battery percentage (SOC) is not implemented; low-voltage warnings are not battery protection. |
+| `battery_led.c` | Verify LED order, colors and charger indications on the PCB. |
+| `io_ultrasonic_old` | Test all eight sensors, their positions, echo voltage levels, crosstalk and actual scan timing. No echo or invalid readings block movement. A GPIO/I2C failure requires reinitialization. |
+| `io_inputs`, `io_shiftreg`, `io_modeswitch` | Verify switch polarity, joystick neutral, shift-register bit order and disconnected-input behavior. |
+| `safety` | Validate stopping distances and sensor coverage. Add direction-aware obstacle handling if needed. An independent hardware E-stop and braking system must be verified. |
+| `comms` | Verify that the Pi/ROS software sends commands continuously, handles stop/reset and decodes the full status packet. |
+| `main.c` | Assisted mode currently behaves like manual mode. All modes depend on a fresh Pi enable command; standalone manual operation is not implemented. |
 
-| Signal | ESP32 GPIO |
+Keep nonzero motor output disabled until calibration, independent stopping hardware and the driver timeout are verified. Check the ADC input voltages physically before applying battery power; disabling ADC reads does not protect the chip from overvoltage.
+
+## Hardware components
+
+These are the main components in the intended ESP32 hardware setup.
+
+| Component | Purpose |
 |---|---|
-| ECHO | 4 |
-| S0, S1, S2 (mux select) | 7, 8, 9 |
-| SDA, SCL | 5, 6 |
+| Seeed XIAO ESP32-S3 | Low-level controller for sensors, switches, safety and motors. |
+| Raspberry Pi 5 | Runs the navigation software and user interface; exchanges commands and status with the ESP32. |
+| 8 × HC-SR04 | Measure distances to nearby obstacles. |
+| 8 × ultrasonic interface PCBs | Connect the sensors to the Mainboard and provide ECHO level conversion. |
+| MCP23008 | I2C GPIO expander providing eight ultrasonic TRIG outputs. |
+| 74HC151 | 8-to-1 multiplexer selecting one ultrasonic ECHO signal. |
+| 2 × 74HC165 | Read 16 digital inputs using three ESP32 pins. |
+| 74HC14 | Inverts the joystick contact signals before the shift register. |
+| Joystick | Provides forward, reverse, left and right requests. |
+| Mode selector | Selects manual, assisted or autonomous operation. |
+| Deadman switch | Press-to-stop input. |
+| Sabertooth 2x32 | Dual motor driver; also reports voltage, current and temperature. |
+| 2 × 24 V, 300 W, 100 RPM gearmotors | Drive the left and right wheels. |
+| 24 V drive battery supply | Powers the motor driver and motors. |
+| Logic battery | Supplies the low-voltage control circuitry. |
+| ADS1115 | Measures drive and logic battery voltages through resistor dividers. |
+| MCP73871 | Logic battery charger; provides charging status signals. |
+| 2 × WS2812 LEDs | Indicate drive and logic battery status. |
+| Mainboard PCB | Connects the ESP32, interface chips, switches and external devices. |
 
-The MCP23008 triggers one sensor at a time. GP7 connects to US1, GP6 to US2, and so on down to GP0 for US8. The mux selects the corresponding ECHO signal. See the [sensor mapping](docs/wiring-and-packets.md#ultrasonic-mapping) for the channel numbers.
+LiDAR, RealSense and the touchscreen are on the Raspberry Pi side; they are not directly controlled by this firmware. The brake, contactor and independent E-stop hardware are outside the implemented ESP32 control path.
 
-### Frequency and timing
+## Connections
 
-Each HC-SR04 generates its own 40 kHz sound burst. We don't need different frequencies because we trigger the sensors one at a time, with a 65 ms wait after each trigger to reduce crosstalk. The [HC-SR04 datasheet](https://cdn.sparkfun.com/datasheets/Sensors/Proximity/HCSR04.pdf) recommends more than 60 ms between measurements. The mux selects the electrical signal, not the sound, so crosstalk still needs to be checked on the wheelchair.
-
-| Setting | Value |
-|---|---:|
-| TRIG HIGH | At least 10 µs |
-| Echo timeout | 30 ms |
-| Wait after TRIG LOW | At least 65 ms |
-| Full scan (8 × 65 ms, plus overhead) | At least 520 ms |
-| Sampling rate per sensor | At most ~1.9 Hz |
-| Pi status rate | About 10 Hz |
-
-The Pi receives the latest saved readings from all eight sensors every 100 ms. This does not mean that every sensor takes a new measurement at 10 Hz.
-
-### Distance calculation
-
-`io_ultrasonic_init()` configures the expander, mux and ECHO interrupt. `io_ultrasonic_update()` selects the next sensor, sends its trigger and processes the echo. The interrupt records when ECHO goes HIGH and LOW.
-
-```c
-int64_t width_us = fall_us - rise_us;
-float distance_m = width_us * 0.0001715f;
-```
-
-The calculation uses the speed of sound (343 m/s), divided by two because sound travels to the object and back. The distance and timestamp are saved for each sensor. `io_ultrasonic_get()` returns the latest reading.
-
-The code keeps the previous valid reading while waiting for a new echo. Failed echoes, distances outside 0.02–4 m and readings at least 1 second old are invalid. A mux GPIO, echo interrupt setup or I2C trigger error stops measurements and invalidates all eight readings until reinitialization. No echo does not mean the path is clear.
-
-Check that the 74HC151 enable pin (pin 7) is LOW, that its non-inverted output is used, and that the ECHO voltage and connector wiring are correct.
-
-## io_i2c.c
-
-Sets up the shared I2C bus for the MCP23008 and ADS1115. The read/write functions access their registers with a timeout of about 10 ms (at least one FreeRTOS tick).
-
-| Setting | Value |
+| ESP32 connection | Connected component / signal |
 |---|---|
-| SDA | GPIO5 |
-| SCL | GPIO6 |
-| Bus speed | 400 kHz |
-| MCP23008 address | 0x20 |
-| ADS1115 address | 0x4B |
+| USB-C data | Raspberry Pi USB; normally `/dev/ttyACM0` on the Pi |
+| GPIO1 | 74HC165 Q7 (serial data) |
+| GPIO2 | 74HC165 CP (clock) |
+| GPIO3 | 74HC165 PL (parallel load) |
+| GPIO4 | 74HC151 selected ECHO output |
+| GPIO5 / GPIO6 | I2C SDA / SCL to MCP23008 and ADS1115 |
+| GPIO7 / GPIO8 / GPIO9 | 74HC151 S0 / S1 / S2 |
+| GPIO10 | Charger enable on applicable PCB revision (unused by main) |
+| GPIO38 | WS2812 LED data |
+| GPIO43 / GPIO44 | Sabertooth motor serial TX / RX |
+| GPIO42 / GPIO41 | Secondary serial TX / RX reserved for brakes (not implemented) |
 
-Both chips share the same two wires, with external pull-ups to 3.3 V.
+- The Pi uses USB only; its Mainboard UART connector is unused.
+- The I2C devices share SDA and SCL, with pull-ups to 3.3 V.
+- Verify common ground, signal voltage levels and the XIAO power arrangement before connecting the boards.
 
-## io_shiftreg.c
+[Detailed wiring, connector pinout and serial packet format](docs/wiring-and-packets.md)
 
-Uses two 74HC165 shift registers to read 16 digital inputs using only three ESP32 pins. The code pulls PL LOW to load the inputs, then reads Q7 and pulses CP to shift each bit into a 16-bit value.
+## Firmware modules
 
-| Signal | ESP32 GPIO |
+### 1. `src/main.c`
+
+Coordinates all active modules. It decides when motor commands may be sent and collects the data reported to the Pi.
+
+- Initializes the hardware and communication modules.
+- Calls `comms` to receive Pi commands, `io_inputs` to read switches and `io_modeswitch` to determine the mode.
+- Updates `io_ultrasonic_old` and calls `safety` before allowing movement.
+- Calls `drive_control` to calculate motor commands and `io_sabertooth` to send them.
+- Updates `io_battery`, battery LEDs and Sabertooth feedback, then sends status through `comms`.
+
+Motor commands are refreshed about every 20 ms and status about every 100 ms (10 Hz). The loop requests a 5 ms delay, rounded to at least one FreeRTOS tick (10 ms in the current configuration); I2C and UART operations add time.
+
+### 2. `comms/`
+
+**File:** `comms.c` — handles USB communication between the ESP32 and Pi.
+
+**Uses:** XIAO native USB Serial/JTAG, USB data cable and ESP32 timer.
+
+- Receives mode, enable/reset flags and requested linear/angular velocity.
+- Checks packet length, version and XOR checksum. A 250 ms command timeout causes a latched stop in `main.c`.
+- Sends all eight distances, switch states, battery readings, driver feedback and safety flags to the Pi.
+- Packet 01 is the command, 04 is full status, and 03 reports requested velocity and last accepted motor commands when the buffer permits. Packet 02 is retained for compatibility.
+
+**Called by:** `main.c`. No other hardware module is called directly.
+
+[Packet fields and units](docs/wiring-and-packets.md#pi-packet-format)
+
+### 3. `io_i2c/`
+
+**File:** `io_i2c.c` — initializes the shared I2C bus and provides register read/write functions.
+
+| Device | Address |
 |---|---|
-| Q7 (serial data) | 1 |
-| CP (clock) | 2 |
-| PL (parallel load) | 3 |
+| MCP23008 GPIO expander | `0x20` |
+| ADS1115 ADC | `0x4B` |
+
+- GPIO5 = SDA; GPIO6 = SCL; I2C0 at 400 kHz.
+- Supports 8-bit and 16-bit register values, with an approximately 10 ms transaction timeout.
+
+**Called by:** `main.c` for initialization, `io_ultrasonic_old` for TRIG outputs and `io_battery` for voltage measurements.
+
+### 4. `io_ultrasonic_old/`
+
+**Files:** `io_ultrasonic.c` and `ultrasonic_echo.c` — measure distance using all eight HC-SR04 sensors, one at a time.
+
+**Uses:** HC-SR04 sensors, MCP23008, 74HC151, ultrasonic PCBs and GPIO4/7/8/9.
+
+- `io_ultrasonic.c` calls `io_i2c` to trigger a sensor through the MCP23008, and selects its ECHO signal using the mux.
+- `ultrasonic_echo.c` records the ECHO rising and falling times using a GPIO interrupt. The distance is calculated from the pulse width: distance = pulse time × speed of sound / 2.
+- Each sensor produces a 40 kHz sound burst. Sensors are triggered separately, with at least 65 ms between triggers to reduce crosstalk.
+- ECHO timeout: 30 ms. Valid distance: 0.02–4 m. Readings at least 1 second old are invalid.
+- A complete eight-sensor scan takes at least 520 ms (at most about 1.9 Hz per sensor). The Pi receives the latest saved readings at about 10 Hz.
+
+| Sensor | TRIG (MCP23008) | ECHO mux channel |
+|---|---|---:|
+| US1 | GP7 | 3 |
+| US2 | GP6 | 2 |
+| US3 | GP5 | 1 |
+| US4 | GP4 | 0 |
+| US5 | GP3 | 7 |
+| US6 | GP2 | 6 |
+| US7 | GP1 | 5 |
+| US8 | GP0 | 4 |
+
+**Called by:** `main.c`. The saved distances and validity flags are passed to `safety` and sent to the Pi through `comms`.
+
+**Wiring:** The 74HC151 enable pin (7) must be LOW and its non-inverted output must be used. Verify ECHO level conversion before connecting the ESP32. Match the Mainboard and sensor PCB signals, not connector pin numbers. [Connector wiring](docs/wiring-and-packets.md#gpio-and-connectors).
+
+### 5. `io_shiftreg/`
+
+**File:** `io_shiftreg.c` — reads two daisy-chained 74HC165 shift registers as a single 16-bit value.
+
+**Uses:** GPIO1 (Q7), GPIO2 (CP), GPIO3 (PL).
 
 | Bits | Inputs |
 |---|---|
@@ -92,148 +153,142 @@ Uses two 74HC165 shift registers to read 16 digital inputs using only three ESP3
 | 4 | VBUS active |
 | 5–7 | Unused |
 | 8–10 | Manual, assisted, autonomous |
-| 11 | Deadman switch |
+| 11 | Deadman |
 | 12–14 | Charger PG, STAT1, STAT2 |
 | 15 | Sabertooth fault |
 
-## io_inputs.c
+The PL signal loads the inputs and CP clocks them out through Q7. Verify the shift registers' clock-inhibit pins are LOW.
 
-Calls `io_shiftreg_read()` once per loop and separates the joystick, deadman and Sabertooth fault inputs. The joystick bits are decoded into forward/reverse and left/right requests. The PCB inverter means a grounded direction contact should read HIGH; verify this on the assembled board. Opposite directions trigger a stop. LOW deadman and LOW Sabertooth fault are treated as stop signals; verify the actual hardware polarity.
+**Called by:** `main.c` for initialization and `io_inputs` for one reading per loop. The same saved bits are passed to the mode and battery modules.
 
-The user presses the deadman to stop. LOW on bit 11 is treated as STOP and releasing it does not clear the stop latch. The deadman is read in io_inputs.c; no separate deadman module is needed. Verify the switch polarity, external bias and disconnected state. The hardware E-stop must work independently of the ESP32.
+### 6. `io_inputs/`
 
-## io_modeswitch.c
+**File:** `io_inputs.c` — decodes the joystick, deadman and motor driver fault from the shift-register reading.
 
-Reads bits 8–10 from the shift registers to determine the selected mode. Exactly one mode contact should be LOW.
+**Uses:** Joystick, 74HC14 inverter, deadman switch and Sabertooth fault output.
 
-| Value | Mode |
+- Calls `io_shiftreg_read()` once to obtain all 16 bits.
+- Joystick HIGH = pressed; all four LOW = neutral. Opposite directions are treated as a conflict.
+- Deadman and Sabertooth fault are active LOW. Pressing the deadman stops movement; releasing it does not clear the stop latch.
+
+**Called by:** `main.c`, which passes the decoded inputs to `safety` and uses the joystick for motor calculations. No separate deadman module is needed.
+
+### 7. `io_modeswitch/`
+
+**File:** `io_modeswitch.c` — determines the selected operating mode using bits 8–10 from the shift-register reading supplied by `main.c`.
+
+| Mode | Operation |
 |---|---|
-| 0 | Manual |
-| 1 | Assisted |
-| 2 | Autonomous |
-| 3 | Invalid |
+| 0 — Manual | Joystick control |
+| 1 — Assisted | Joystick control; additional assistance not yet implemented |
+| 2 — Autonomous | Pi linear/angular velocity commands |
+| 3 — Invalid | Movement blocked |
 
-Manual and assisted use the joystick; autonomous uses Pi velocity commands. For now all modes require a fresh Pi enable command and use the same conservative obstacle checks. Assisted mode has no additional steering assistance yet.
+Exactly one mode contact must be LOW. All three operating modes currently require a fresh Pi enable command and the same obstacle checks.
 
-## io_sabertooth.c
+**Called by:** `main.c`. Uses the bit definitions in `io_shiftreg.h` without reading the hardware again.
 
-The Sabertooth 2x32 controls both motors using packet serial communication.
+### 8. `safety/`
 
-| Setting | Value |
+**File:** `safety.c` — checks whether sensor readings, stop inputs, communication and operating mode allow movement.
+
+- Obstacle flag is set if any valid distance is 2 m or less; it clears only when all eight valid distances are at least 2.2 m. These are provisional thresholds.
+- Missing, stale or out-of-range readings block movement.
+- Deadman, driver fault, conflicting joystick directions, Pi timeout and invalid/mismatched mode set safety flags.
+
+**Uses:** The ultrasonic reading structure from `io_ultrasonic.h`; all readings and input states are supplied by `main.c`.
+
+**Called by:** `main.c`, which handles the stop latch and motor output. `safety.c` does not send motor commands itself.
+
+A mode change, safety fault or explicit Pi disable latches a stop. To resume, the Pi must send a neutral disable followed by a neutral reset with enable OFF, matching mode and no active faults; the joystick must also be neutral and calibration valid. After the latch clears, a separate enable command is required.
+
+### 9. `drive_control/`
+
+**Files:** `drive_control.c`, `drive_config.h` — calculate left/right motor commands using differential drive.
+
+**Uses:** Wheel spacing, requested linear/angular velocity, measured wheel-speed calibration and motor direction settings.
+
+- Left wheel = linear velocity − angular velocity × wheel spacing / 2.
+- Right wheel = linear velocity + angular velocity × wheel spacing / 2.
+- Converts wheel speeds to signed motor power commands and limits both together when necessary. Angular velocity is converted from mrad/s to rad/s for the calculation.
+
+| Setting in `drive_config.h` | Current value |
 |---|---|
-| UART | UART1, 9600 baud, 8N1 |
-| TX | GPIO43 to S1 |
-| RX | GPIO44 from S2 |
-| Address | 128 |
-| Motor command range | -127 to 127 |
-
-TX and RX are configured by default. Before connecting, verify common ground, S2 serial output voltage and the Mainboard RX wiring. Confirm the driver is in the correct serial mode with the required command sets enabled.
-
-### Motor commands
-
-`io_sabertooth_init()` sets up UART and sends zero to both motors. `io_sabertooth_set_motors()` sends one four-byte packet per motor.
-
-| Byte | Function |
-|---|---|
-| 0 | Sabertooth address |
-| 1 | Motor and direction: 0/1 for M1, 4/5 for M2 |
-| 2 | Power level (0–127) |
-| 3 | Checksum: sum of the first three bytes AND 0x7F |
-
-Positive commands select forward, negative commands select reverse, and zero requests zero output. These are power commands, not measured speed. `io_sabertooth_stop()` calls `io_sabertooth_set_motors(0, 0)`. Invalid motor commands also request zero output.
-
-The original motor packet code is unchanged. Main sends the calculated motor commands only when enabled and safe. Wheel direction, speed calibration, braking and the driver's independent timeout still need verification. Sending a packet successfully does not prove the motors stopped.
-
-## drive_control.c
-
-Located in `components/drive_control/` with its header and configuration. `main.c` uses this component to calculate motor commands; `io_sabertooth.c` sends them.
-
-Calculates the left and right wheel speeds from the requested linear and angular velocity:
-
-- Left = linear - angular × wheel spacing / 2
-- Right = linear + angular × wheel spacing / 2
-
-Angular velocity is converted from milliradians/s to radians/s. Each wheel speed is converted to a Sabertooth power command using its measured speed at the configured power limit. Both commands are scaled together if either exceeds the limit. This is an open-loop estimate, not encoder feedback.
-
-Set the measured wheel spacing, motor mapping, forward signs, speed at the power limit and joystick speed/turn rate in `components/drive_control/drive_config.h`. The power limit starts at 15 (from the original bench code); it is not a validated safe speed. The motors are two 24 V, 300 W, 100 RPM worm gearmotors. With assumed direct drive to 24-inch wheels, the ideal speed at command 15 is about 377 mm/s; this is not measured calibration.
-
-| Parameter | Initial value |
-|---|---|
+| Motor output enabled | No |
 | Wheel spacing | 550 mm (estimate) |
+| Motor power limit | 15 out of 127 (provisional) |
 | Joystick linear / angular request | 100 mm/s / 200 mrad/s |
 | Maximum linear / angular request | 200 mm/s / 400 mrad/s |
-| Motor 1 | Left (proposed wiring) |
-| Speed at power limit and forward signs | Unset; measure and verify |
+| M1 assignment | Left (unverified) |
+| Wheel-speed calibration and forward signs | Unset |
 
-The velocity limits bound requests, not actual speed. Motor output remains disabled. Do not enable until the independent E-stop, brake circuit, driver timeout, switch wiring and sensor coverage have been verified. No passenger during bench testing.
+**Called by:** `main.c`, which supplies joystick or Pi velocity requests and passes the calculated commands to `io_sabertooth`. This module does not communicate with the driver directly. The speed limits apply to requests, not measured wheel speed.
 
-## sabertooth_feedback.c
+### 10. `io_sabertooth/`
 
-`io_sabertooth_poll()` requests one measurement at a time and reads replies without waiting for a complete response. The reply timeout is 100 ms, with another 100 ms between queries. UART writes still take time. `io_sabertooth_get()` returns the saved readings; missing, failed or at least 2-second-old values are marked invalid. Main stops sending diagnostic queries after a motor UART failure.
+**File:** `io_sabertooth.c` — sends motor power commands to the Sabertooth 2x32.
+
+**Uses:** UART1, GPIO43 TX → S1, GPIO44 RX ← S2, common ground, 9600 baud (8N1), address 128.
+
+- Initializes UART and requests zero output from both motors.
+- Sends one four-byte packet per motor: address, direction command, power level and checksum.
+- Accepts signed commands from −127 to +127. Invalid commands request zero output.
+- `io_sabertooth_stop()` sends zero to both motors; this is not proof of braking or physical stopping.
+
+**Called by:** `main.c`. Calls `sabertooth_feedback_reset()` during initialization.
+
+**File:** `sabertooth_feedback.c` — requests measurements using the same UART.
 
 | Query | Measurement |
 |---|---|
-| M1: getb | Battery voltage (0.1 V units) |
-| M1: getc | Motor 1 current (0.1 A units) |
-| M2: getc | Motor 2 current (0.1 A units) |
-| M1: gett | Driver temperature for M1 (°C) |
-| M2: gett | Driver temperature for M2 (°C) |
+| `M1: getb` | Battery voltage (0.1 V) |
+| `M1: getc`, `M2: getc` | Motor currents (0.1 A) |
+| `M1: gett`, `M2: gett` | Driver temperatures (°C) |
 
-Motor current is not battery current, and driver temperature is not motor temperature. Feedback is enabled by default; the parser expects documented plain-text replies without an extra checksum. These values are monitoring data, not wheel speed feedback or automatic current/temperature protection. In DEScribe verify packet/plain-text serial mode, address 128, 9600 baud and both command sets. The combined legacy motor commands and plain-text queries, independent finite driver timeout, battery protection, current limit and brake behavior must be verified on the bench before enabling nonzero motor output.
+- Queries one value at a time, with a 100 ms reply timeout and 100 ms between queries. Values at least 2 seconds old are invalid.
+- Feedback is enabled by default, but is for monitoring only; it does not measure wheel speed or implement current/temperature protection.
 
-[Sabertooth 2x32 manual](https://www.dimensionengineering.com/datasheets/Sabertooth2x32.pdf)
+**Called by:** `main.c` through `io_sabertooth_poll()` and `io_sabertooth_get()`. Confirm the packet/plain-text serial settings and reply format in DEScribe. [Sabertooth manual](https://www.dimensionengineering.com/datasheets/Sabertooth2x32.pdf).
 
-## io_battery.c
+### 11. `io_battery/`
 
-Uses the ADS1115 ADC to measure battery voltage and the MCP73871 charger status pins to report charging information.
+**File:** `io_battery.c` — reads battery voltages and interprets the logic charger status.
 
-| ADS1115 input | Battery | Divider (top / bottom) |
+**Uses:** ADS1115, MCP73871, resistor dividers and charger status bits from the 74HC165.
+
+| ADC input | Battery | Divider (top / bottom) |
 |---|---|---|
-| AIN0 | Logic | 100k / 330k |
-| AIN1 | Drive | 100k / 13k |
+| AIN0 | Logic | 100 kΩ / 330 kΩ |
+| AIN1 | Drive | 100 kΩ / 13 kΩ |
 
-io_battery_update() reads PG, STAT1 and STAT2 from the shift register every loop, even with ADC measurements disabled. ADC conversions are started and checked in later iterations rather than waiting in the control loop. Both voltages are updated together about once per second. Failed readings or readings older than 3 seconds are invalidated.
+- Calls `io_i2c` to configure and read the ADC. Conversions are checked across loop iterations, without waiting for a conversion to finish.
+- Updates both voltages about once per second when enabled. Failed readings or readings at least 3 seconds old are invalid.
+- Decodes PG, STAT1 and STAT2 (active LOW) from the shift-register bits supplied by `main.c`, even when ADC reads are disabled.
+- Low-voltage warnings: drive 24.0 V (clear at 24.5 V); logic 3.4 V (clear at 3.5 V). These are provisional warnings, not protection cutoffs.
+- Battery SOC is unknown (255). The charger low-battery indication depends on the installed MCP73871 variant.
 
-| Battery | Low warning | Clear warning |
-|---|---:|---:|
-| Drive | 24.0 V | 24.5 V |
-| Logic | 3.4 V | 3.5 V |
+**Called by:** `main.c`. Calls `battery_led_update()` to display battery status.
 
-These are provisional voltage warnings, not protection cutoffs. Separate thresholds prevent LED flicker. The MCP73871 low-battery indication is decoded when supported by the installed variant.
+**Important:** The drive divider produces about 3.36 V at 29.2 V; the logic divider produces about 3.22 V at 4.2 V. Verify ADC supply/input limits, resistor tolerances and charger status pull-up levels before connecting power. ADC measurements remain disabled.
 
-ADC measurements remain disabled in main. Check the ADC supply and input limits first: the drive divider gives about 3.36 V at 29.2 V, and the logic divider gives about 3.22 V at 4.2 V. Disabling measurements does not electrically protect the ADC. Verify charger status pull-ups, voltage levels and resistor tolerances. Battery percentage remains unknown (255); voltage alone is not a calibrated SOC measurement.
+**File:** `battery_led.c` — controls two WS2812 LEDs using GPIO38 and the ESP-IDF LED strip driver.
 
-## battery_led.c
-
-Controls two WS2812 LEDs using GPIO38, one for the drive battery and one for the logic battery. Main initializes the LEDs and updates them about every 100 ms. io_battery_update_leds() chooses green for normal, amber for low, blue for logic charging, red for fault and off for unknown. With ADC measurements disabled, the drive LED stays off; the logic LED uses charger status. Verify physical LED order and status signals.
-
-## io_outputs.c
-
-Controls GPIO10 for charger enable on one PCB revision. Not enabled until the assembled PCB revision is confirmed. This pin is not a brake output.
-
-## safety.c
-
-Checks the ultrasonic readings, deadman, Sabertooth fault, mode and Pi command timeout.
-
-| Condition | Response |
+| Color | Meaning |
 |---|---|
-| Any valid distance ≤ 2 m | Set obstacle flag |
-| All eight valid and ≥ 2.2 m | Clear obstacle flag |
-| Between thresholds | Keep previous obstacle flag |
-| Invalid reading | Block clearance |
-| Deadman, Sabertooth fault or conflicting joystick directions | Stop input flag |
-| No valid Pi command for 250 ms | Timeout flag |
-| Invalid mode | Mode flag |
+| Green | Normal / logic charge complete |
+| Amber | Low battery |
+| Blue | Logic battery charging |
+| Red | Fault |
+| Off | Unknown |
 
-The obstacle flag starts set. The distances are provisional, not validated stopping distances. Main latches a stop when any safety flag is set or the motor UART fails. A reset requires a new reset edge, zero speed, motor enable OFF, neutral joystick, matching mode, valid calibration and no active faults. A separate enable command is required after reset. Changing modes, a timeout, pressing the deadman or receiving an explicit disable command latches a stop. After a neutral reset with enable OFF, send a separate enable command with reset OFF; another plain disable requires a new reset.
+LED 0 represents the drive battery; LED 1 represents the logic battery. With ADC disabled, the drive LED stays off and the logic LED uses charger status.
 
-## comms.c
+**Called by:** `main.c` for initialization and `io_battery.c` for color updates about every 100 ms.
 
-Uses native USB Serial/JTAG for communication with the Raspberry Pi, normally through `/dev/ttyACM0`. Connect the XIAO USB-C port to a Pi USB port with a data cable. No separate Pi TX/RX wires are needed. The Sabertooth still uses UART1.
+### 12. `io_outputs/`
 
-Uses one shared packet-sending function and a fixed-length command receiver. Checks packet length, version and XOR checksum. The existing packet types and payloads are unchanged. If no valid command arrives for 250 ms, the motor stop is latched. Do not mix text logs with binary packets.
+**File:** `io_outputs.c` — configures GPIO10 and changes its output level for charger enable on the applicable PCB revision.
 
-The ESP32 sends status packet type 04 about every 100 ms. It contains all eight distances, reading ages, switch states, battery and Sabertooth information, and safety flags. Distances are stored in meters in the ultrasonic module and sent as integer millimeters in the packet. The Pi parser needs to support type 04. The existing type 03 motor-test packet also reports requested velocity and the last motor commands accepted by the UART (not measured speed). It is sent when the serial buffer permits.
+**Uses:** GPIO10 and the charger-enable circuit. The header also defines the primary and secondary Sabertooth serial pins.
 
-See the [packet format](docs/wiring-and-packets.md#pi-packet-format).
-
+**Called by:** No active module. `main.c` does not initialize this output; confirm the assembled PCB revision before integrating it. It is not a motor brake or contactor output.
