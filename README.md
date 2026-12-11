@@ -2,7 +2,7 @@
 
 The ESP32 reads the eight ultrasonic sensors, switches and battery information, talks to the Sabertooth, and sends data to the Raspberry Pi.
 
-**This version is for stationary testing.** Motor commands are always zero. Keep the hardware E-stop active and motor motion physically inhibited. The code still needs a build and hardware test.
+**Stationary testing: Motor commands are always zero. Keep the hardware E-stop active and motor motion physically inhibited. 
 
 ## Connections
 
